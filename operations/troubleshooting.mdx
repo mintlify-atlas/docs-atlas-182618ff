@@ -1,0 +1,413 @@
+---
+title: "Troubleshooting"
+description: "Diagnose and fix common issues with Volcano job scheduling and cluster operations."
+keywords: ["volcano", "troubleshooting", "debugging", "pending", "scheduling", "logs", "webhook"]
+---
+
+## Checking logs
+
+Before investigating specific symptoms, collect logs from the relevant Volcano components.
+
+<CodeGroup>
+
+```bash Scheduler logs
+kubectl logs -n volcano-system -l app=volcano-scheduler --tail=200
+```
+
+```bash Controller logs
+kubectl logs -n volcano-system -l app=volcano-controller-manager --tail=200
+```
+
+```bash Admission webhook logs
+kubectl logs -n volcano-system -l app=volcano-admission --tail=200
+```
+
+```bash Follow logs in real time
+kubectl logs -n volcano-system -l app=volcano-scheduler -f
+```
+
+</CodeGroup>
+
+### Enable debug logging
+
+Volcano supports dynamic log level changes without a restart. The scheduler exposes a Unix socket for this purpose:
+
+<Steps>
+  <Step title="Identify the scheduler pod">
+    ```bash
+    kubectl get pod -n volcano-system -l app=volcano-scheduler
+    ```
+  </Step>
+  <Step title="Exec into the pod and set log level">
+    ```bash
+    kubectl exec -n volcano-system -it <scheduler-pod-name> -- \
+      curl --unix-socket /tmp/socks/klog.sock \
+      "http://localhost/setlevel?level=5&duration=300s"
+    ```
+
+    This sets verbosity to level 5 for 5 minutes, then reverts automatically. Level 4–6 is useful for debugging scheduling decisions.
+  </Step>
+  <Step title="Collect the verbose logs">
+    ```bash
+    kubectl logs -n volcano-system <scheduler-pod-name> -f
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Common issues
+
+<AccordionGroup>
+  <Accordion title="Job stuck in Pending state">
+    A job remains `Pending` when its PodGroup cannot be moved to `Inqueue`.
+
+    **Diagnose:**
+
+    ```bash
+    # Check PodGroup status
+    kubectl get podgroup -n <namespace>
+    kubectl describe podgroup <podgroup-name> -n <namespace>
+
+    # Check the job's minAvailable setting
+    kubectl describe vcjob <job-name> -n <namespace> | grep -i minavailable
+
+    # Check queue capacity
+    kubectl get queue
+    kubectl describe queue <queue-name>
+    ```
+
+    **Common causes:**
+
+    - The queue's total allocated resources already meet or exceed its capacity. Free up resources or increase queue weight/deserved.
+    - `minAvailable` is set higher than the number of schedulable pods in the cluster. Check node allocatable resources with `kubectl describe nodes`.
+    - The `enqueue` action is not configured — without it, PodGroups never move from `Pending` to `Inqueue`.
+    - The queue does not exist or the job references a non-existent queue name.
+
+    **Fix:**
+
+    Verify the scheduler has the `enqueue` action configured:
+
+    ```bash
+    kubectl get configmap volcano-scheduler-configmap -n volcano-system -o yaml | grep actions
+    ```
+
+    The output should include `enqueue` before `allocate`.
+  </Accordion>
+
+  <Accordion title="Job stuck in Inqueue state">
+    A job is `Inqueue` but its pods are never scheduled to nodes.
+
+    **Diagnose:**
+
+    ```bash
+    # Check pod statuses within the job
+    kubectl get pods -n <namespace> -l volcano.sh/job-name=<job-name>
+
+    # Look for unschedulable events on the pods
+    kubectl describe pod <pod-name> -n <namespace> | grep -A5 Events
+
+    # Check node capacity
+    kubectl describe nodes | grep -A5 "Allocated resources"
+    ```
+
+    **Common causes:**
+
+    - Pods request more CPU or memory than any single node can provide. Check `requests` in the pod spec against node allocatable.
+    - Node taints are blocking pod placement and the pod has no matching tolerations.
+    - A `nodeSelector` or `affinity` rule restricts the pod to nodes that do not exist or are already full.
+    - Resource quotas in the namespace prevent pod creation even though node capacity is available.
+
+    **Fix:**
+
+    If pods are unschedulable due to resource constraints, review the job's task `requests` field:
+
+    ```yaml
+    tasks:
+    - name: worker
+      replicas: 4
+      template:
+        spec:
+          containers:
+          - resources:
+              requests:
+                cpu: "2"      # must be satisfiable on at least one node
+                memory: "4Gi"
+    ```
+  </Accordion>
+
+  <Accordion title="Pods evicted unexpectedly">
+    Running pods are evicted and their jobs are rescheduled or fail.
+
+    **Diagnose:**
+
+    ```bash
+    # Look for eviction events
+    kubectl get events -n <namespace> --field-selector reason=Evicted
+
+    # Check preemption events in scheduler logs
+    kubectl logs -n volcano-system -l app=volcano-scheduler | grep -i preempt
+
+    # Check job priority class
+    kubectl describe vcjob <job-name> -n <namespace> | grep priorityClassName
+    ```
+
+    **Common causes:**
+
+    - A higher-priority job was submitted and the `preempt` action evicted lower-priority pods to free capacity.
+    - A queue's borrowed resources were reclaimed by the `reclaim` action when the owning queue needed them back.
+    - Node-level eviction by the kubelet due to memory pressure — this is outside Volcano's control.
+
+    **Fix:**
+
+    To prevent a job from being preempted by Volcano, set `enablePreemptable: false` on the `gang` and `drf` plugins, or assign a higher priority class to the job:
+
+    ```yaml
+    spec:
+      priorityClassName: high-priority
+    ```
+
+    To prevent reclamation, set `reclaimable: false` on the queue:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: Queue
+    metadata:
+      name: my-queue
+    spec:
+      reclaimable: false
+    ```
+  </Accordion>
+
+  <Accordion title="Scheduler not picking up new jobs">
+    Jobs are submitted but the scheduler does not assign pods to nodes, even though resources appear available.
+
+    **Diagnose:**
+
+    ```bash
+    # Verify the scheduler is running
+    kubectl get pods -n volcano-system -l app=volcano-scheduler
+
+    # Check for configuration errors in scheduler logs
+    kubectl logs -n volcano-system -l app=volcano-scheduler | grep -i error
+
+    # Confirm the ConfigMap parses correctly
+    kubectl get configmap volcano-scheduler-configmap -n volcano-system -o yaml
+    ```
+
+    **Common causes:**
+
+    - The `volcano-scheduler-configmap` contains invalid YAML. A parse error causes the scheduler to fall back to its last valid configuration or stop scheduling entirely.
+    - The scheduler pod is in `CrashLoopBackOff` or `Error` state.
+    - The `allocate` action is missing from the `actions` list.
+    - A plugin referenced in `tiers` does not exist or is misspelled.
+
+    **Fix:**
+
+    Validate the ConfigMap YAML:
+
+    ```bash
+    kubectl get configmap volcano-scheduler-configmap -n volcano-system \
+      -o jsonpath='{.data.volcano-scheduler\.conf}' | python3 -c "import sys,yaml; yaml.safe_load(sys.stdin)"
+    ```
+
+    If the scheduler pod is crashing, describe it for events:
+
+    ```bash
+    kubectl describe pod -n volcano-system -l app=volcano-scheduler
+    ```
+  </Accordion>
+
+  <Accordion title="Queue not visible or not working">
+    A submitted job references a queue that does not appear to exist or is not accepting work.
+
+    **Diagnose:**
+
+    ```bash
+    # List all queues
+    kubectl get queue
+
+    # Check queue status
+    kubectl describe queue <queue-name>
+
+    # Check RBAC — can the service account create/get queues?
+    kubectl auth can-i get queues --as system:serviceaccount:<namespace>:<sa-name>
+    ```
+
+    **Common causes:**
+
+    - The `Queue` resource was never created. Volcano does not create queues automatically. You must create a `Queue` object before submitting jobs to it.
+    - The queue exists but its `state` is `Closed`. Jobs submitted to a closed queue remain `Pending`.
+    - RBAC policies prevent the job's service account from accessing queue resources.
+
+    **Fix:**
+
+    Create the queue explicitly:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: Queue
+    metadata:
+      name: my-queue
+    spec:
+      weight: 1
+      reclaimable: true
+    ```
+
+    Check queue state:
+
+    ```bash
+    kubectl get queue my-queue -o jsonpath='{.status.state}'
+    ```
+
+    To open a closed queue:
+
+    ```bash
+    kubectl patch queue my-queue --type='merge' -p='{"spec":{"state":"Open"}}'
+    ```
+  </Accordion>
+
+  <Accordion title="CRD version mismatch">
+    Errors like `no kind is registered for the type` or `the server could not find the requested resource` when creating Volcano resources.
+
+    **Diagnose:**
+
+    ```bash
+    # Check which CRD versions are installed
+    kubectl get crd jobs.batch.volcano.sh -o jsonpath='{.spec.versions[*].name}'
+    kubectl get crd queues.scheduling.volcano.sh -o jsonpath='{.spec.versions[*].name}'
+
+    # Check the Kubernetes version
+    kubectl version --short
+    ```
+
+    **Common causes:**
+
+    - The Volcano version installed does not match the Kubernetes version in the cluster. Volcano requires Kubernetes 1.21 or later.
+    - CRDs were not updated after a Volcano upgrade.
+    - The manifest uses an older API version (e.g., `scheduling.volcano.sh/v1alpha1`) that no longer exists.
+
+    **Fix:**
+
+    Re-apply the CRD manifests for your Volcano version:
+
+    ```bash
+    kubectl apply -f https://raw.githubusercontent.com/volcano-sh/volcano/master/installer/volcano-development.yaml
+    ```
+
+    Or upgrade via Helm:
+
+    ```bash
+    helm upgrade volcano volcano-sh/volcano -n volcano-system
+    ```
+  </Accordion>
+
+  <Accordion title="Webhook errors on resource creation">
+    Pod or job creation fails with errors referencing `volcano-admission-service`.
+
+    **Diagnose:**
+
+    ```bash
+    # Check admission pod status
+    kubectl get pods -n volcano-system -l app=volcano-admission
+
+    # Look for TLS or certificate errors
+    kubectl logs -n volcano-system -l app=volcano-admission | grep -i "tls\|cert\|x509"
+
+    # Inspect the webhook configurations
+    kubectl get mutatingwebhookconfigurations | grep volcano
+    kubectl get validatingwebhookconfigurations | grep volcano
+    ```
+
+    **Common causes:**
+
+    - The TLS certificate used by the admission service has expired or was not issued for the correct service DNS name.
+    - The `volcano-admission` pod is not running or is unhealthy.
+    - The webhook `timeoutSeconds` is too short for the cluster's load (default 10s). See [Performance tuning](/operations/performance-tuning) for details.
+    - The `caBundle` in the webhook configuration does not match the certificate the admission service is serving.
+
+    **Fix:**
+
+    Restart the admission pod to trigger certificate renewal (if Volcano manages its own certificates):
+
+    ```bash
+    kubectl rollout restart deployment volcano-admission -n volcano-system
+    ```
+
+    If using cert-manager, check that the `Certificate` resource is valid:
+
+    ```bash
+    kubectl get certificate -n volcano-system
+    kubectl describe certificate <cert-name> -n volcano-system
+    ```
+
+    For the webhook timeout issue specifically:
+
+    ```bash
+    kubectl patch mutatingwebhookconfiguration volcano-admission-service-pods-mutate \
+      --type='json' \
+      -p='[{"op":"replace","path":"/webhooks/0/timeoutSeconds","value":30}]'
+    ```
+  </Accordion>
+
+  <Accordion title="PodGroup created but job never starts">
+    A PodGroup exists and its status is not `Pending`, but no pods are ever created for the job.
+
+    **Diagnose:**
+
+    ```bash
+    # Check PodGroup phase
+    kubectl get podgroup -n <namespace>
+
+    # Check controller logs for the job
+    kubectl logs -n volcano-system -l app=volcano-controller-manager | grep <job-name>
+
+    # Verify the VCJob exists
+    kubectl get vcjob -n <namespace>
+    ```
+
+    **Common causes:**
+
+    - The `volcano-controller-manager` is not running or has not reconciled the job yet.
+    - `minAvailable` in the PodGroup is set higher than the job's total pod count.
+    - The job's `policies` field has a policy that immediately moves the job to `Completed` or `Failed` state.
+
+    **Fix:**
+
+    Check the job's current phase:
+
+    ```bash
+    kubectl get vcjob <job-name> -n <namespace> -o jsonpath='{.status.state.phase}'
+    ```
+
+    If the phase is `Failed`, check the failure reason:
+
+    ```bash
+    kubectl describe vcjob <job-name> -n <namespace> | grep -A5 "State:"
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Getting help
+
+If you cannot resolve an issue with the information above:
+
+<CardGroup cols={2}>
+  <Card title="GitHub Issues" icon="github" href="https://github.com/volcano-sh/volcano/issues">
+    Search existing issues or open a new one. Include the Volcano version, Kubernetes version, scheduler ConfigMap, and relevant log output. One issue per bug report.
+  </Card>
+  <Card title="Slack" icon="slack" href="https://cloud-native.slack.com/archives/C011GBZ16G0">
+    Join the `#volcano` channel in the CNCF Slack workspace for community support and discussion.
+  </Card>
+</CardGroup>
+
+When filing a bug report, include:
+
+- Volcano version (`kubectl get deployment -n volcano-system volcano-scheduler -o jsonpath='{.spec.template.spec.containers[0].image}'`)
+- Kubernetes version (`kubectl version --short`)
+- Scheduler ConfigMap contents
+- Relevant component logs (scheduler, controller, or admission depending on the issue)
+- Steps to reproduce the problem
+- The full error message or unexpected behavior observed

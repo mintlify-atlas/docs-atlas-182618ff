@@ -1,0 +1,118 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Volcano",
+  "projectDescription": "A Cloud Native batch scheduling system for Kubernetes that optimizes AI/ML, HPC, and Big Data workloads with gang scheduling, fair-share queuing, and rich plugin support.",
+  "theme": "aspen",
+  "primaryColor": "#0c0c0c",
+  "lightColor": "#c3c3c3",
+  "darkColor": "#ef3e1c",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Installation",
+            "pages": [
+              "installation/helm",
+              "installation/yaml",
+              "installation/monitoring"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/job",
+              "concepts/queue",
+              "concepts/podgroup",
+              "concepts/scheduling-actions"
+            ]
+          },
+          {
+            "group": "Workload Guides",
+            "pages": [
+              "workloads/pytorch",
+              "workloads/tensorflow",
+              "workloads/spark",
+              "workloads/mpi",
+              "workloads/ray"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/configuration",
+              "operations/performance-tuning",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Reference",
+        "groups": [
+          {
+            "group": "Scheduler Plugins",
+            "pages": [
+              "reference/plugins/gang",
+              "reference/plugins/drf",
+              "reference/plugins/capacity",
+              "reference/plugins/binpack",
+              "reference/plugins/network-topology"
+            ]
+          },
+          {
+            "group": "CLI Reference",
+            "pages": [
+              "reference/cli/vsub",
+              "reference/cli/vjobs",
+              "reference/cli/vqueues"
+            ]
+          },
+          {
+            "group": "API Reference",
+            "pages": [
+              "reference/api/job",
+              "reference/api/queue",
+              "reference/api/podgroup"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Gang scheduling — all-or-nothing pod group scheduling for distributed workloads",
+    "Fair-share queue management with hierarchical queues and capacity guarantees",
+    "Rich plugin ecosystem: DRF, bin-packing, node topology, GPU sharing, and more",
+    "Preemption and reclaim actions for priority-based resource allocation",
+    "First-class integration with PyTorch, TensorFlow, Spark, MPI, Ray, and Flink",
+    "NUMA-aware and network topology-aware scheduling for HPC workloads",
+    "JobFlow — DAG-based workflow orchestration for multi-stage batch pipelines",
+    "Colocation support for online/offline workload mixing with QoS guarantees",
+    "Dynamic Resource Allocation (DRA) support for heterogeneous accelerators",
+    "Volcano CLI (vcctl) for submitting and managing batch jobs"
+  ],
+  "publicApiSurface": [
+    "batch/v1alpha1.Job CRD — volcano batch job with multi-task and lifecycle policies",
+    "scheduling/v1beta1.Queue CRD — queue with weight, capability, and guarantee resources",
+    "scheduling/v1beta1.PodGroup CRD — pod group for gang scheduling",
+    "flow/v1alpha1.JobFlow CRD — DAG workflow of volcano jobs",
+    "flow/v1alpha1.JobTemplate CRD — reusable job template",
+    "vcctl vsub — submit a batch job",
+    "vcctl vjobs — list and inspect batch jobs",
+    "vcctl vqueues — list and manage queues",
+    "vcctl vcancel — cancel a running job",
+    "vcctl vsuspend / vresume — suspend and resume jobs",
+    "Scheduler Plugin interface — OnSessionOpen / OnSessionClose hooks",
+    "Scheduler Action interface — Execute(ssn *Session)"
+  ]
+}

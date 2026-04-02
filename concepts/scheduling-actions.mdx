@@ -1,0 +1,167 @@
+---
+title: "Scheduling Actions"
+description: "How Volcano's scheduler executes actions in sequence to allocate, preempt, and reclaim resources."
+keywords: ["volcano", "scheduler", "actions", "allocate", "preempt", "reclaim", "enqueue", "backfill", "shuffle"]
+---
+
+The Volcano scheduler runs a configurable pipeline of **actions** in each scheduling cycle. Actions are executed sequentially in the order they appear in the scheduler configuration. Each action reads and writes to a shared **Session** — an in-memory snapshot of cluster state, queue state, and job/task state.
+
+Plugins such as `gang`, `priority`, `drf`, and `proportion` attach hooks (e.g., `JobOrderFn`, `TaskOrderFn`, `PredicateFn`) to the Session. Actions call these hooks to make plugin-aware decisions without being coupled to any specific plugin.
+
+## The six built-in actions
+
+| Action | Phase | Purpose | When to use |
+|--------|-------|---------|-------------|
+| `enqueue` | Pre-allocation | Moves PodGroups from `Pending` → `Inqueue` when resources are available | Always include to enable gang scheduling gating |
+| `allocate` | Allocation | Assigns pending pods to nodes respecting queue capacity and weight | Always include as the primary scheduler |
+| `backfill` | Allocation | Schedules best-effort (zero-resource) tasks that were skipped by `allocate` | Include when you run best-effort workloads |
+| `preempt` | Post-allocation | Evicts lower-priority jobs within a queue to free resources for higher-priority ones | Include when you need priority-based preemption within queues |
+| `reclaim` | Post-allocation | Takes back resources loaned to other queues when the owning queue needs them | Include when queues share idle resources and you want them reclaimed |
+| `shuffle` | Rebalancing | Evicts running pods so they can be rescheduled onto better nodes | Include for periodic bin-packing rebalancing |
+
+## Action details
+
+### enqueue
+
+The `enqueue` action examines all PodGroups in `Pending` state and promotes them to `Inqueue` when the cluster has enough resources to satisfy their `minResources` requirement. Only `Inqueue` PodGroups are considered by the `allocate` action.
+
+**Key behavior from source** (`pkg/scheduler/actions/enqueue/enqueue.go`):
+- Iterates queues ordered by `QueueOrderFn` (respects priority/weight plugins)
+- For each pending job, calls `ssn.JobEnqueueable(job)` — plugins like `overcommit` and `proportion` implement this hook to gate admission based on queue capacity
+- If enqueueable, transitions the PodGroup phase to `PodGroupInqueue`
+
+<Info>
+If `enqueue` is not included in the action chain, the `allocate` action automatically promotes `Pending` PodGroups to `Inqueue` so scheduling is not blocked.
+</Info>
+
+### allocate
+
+The `allocate` action is the primary resource assignment step. It picks a queue, picks a job from that queue, picks a pending task from that job, runs node predicates, scores candidate nodes, and binds the task to the best node.
+
+**Algorithm** (from `pkg/scheduler/actions/allocate/allocate.go`):
+1. Pick a queue using `QueueOrderFn` (plugins control ordering — e.g., `drf` orders by dominant resource share)
+2. Check if the queue is overused; skip if so
+3. Pick a job from the queue using `JobOrderFn`
+4. Pick a pending task from the job using `TaskOrderFn`
+5. Run `PredicateFn` to filter ineligible nodes
+6. Run `NodeOrderFn` to score remaining nodes
+7. Bind the task to the highest-scoring node
+
+Best-effort tasks (zero resource requests) are skipped by `allocate` — they are handled by `backfill`.
+
+### backfill
+
+The `backfill` action schedules **best-effort** pods that have no resource requests. These pods are skipped during `allocate` because they do not compete for tracked resources. `backfill` fills idle capacity with these low-priority tasks without displacing resource-requesting workloads.
+
+**Key behavior** (`pkg/scheduler/actions/backfill/backfill.go`):
+- Only processes tasks where `task.BestEffort == true` (i.e., `resources.requests` is empty)
+- Skips pending jobs (PodGroup must be `Inqueue` or higher)
+- Applies queue and job ordering consistent with `allocate`
+
+### preempt
+
+The `preempt` action evicts lower-priority running tasks within a queue to make room for higher-priority pending tasks in the same queue. It operates within a single queue — cross-queue resource recovery is handled by `reclaim`.
+
+**Key behavior** (`pkg/scheduler/actions/preempt/preempt.go`):
+- Only considers jobs that are "starving" (`ssn.JobStarving`) — i.e., they have pending tasks that cannot be allocated
+- Filters candidate victim tasks using the `Preemptable` plugin hook (plugins like `gang` protect jobs where eviction would drop below `minAvailable`)
+- BestEffort tasks cannot preempt non-BestEffort tasks
+- Supports topology-aware preemption mode (enabled via `enableTopologyAwarePreemption` argument)
+
+<Warning>
+Jobs with `networkTopology` configured currently do not support preemption.
+</Warning>
+
+### reclaim
+
+The `reclaim` action takes back resources that were lent to other queues. When a queue is using more than its deserved share (by borrowing idle resources from another queue), the owning queue can trigger reclamation when it needs those resources.
+
+**Key behavior** (`pkg/scheduler/actions/reclaim/reclaim.go`):
+- Only reclaims from queues where `reclaimable: true`
+- Evicts running tasks from the over-using queue to free resources for the starving queue
+- Respects the `ReclaimableFn` plugin hook — the `proportion` plugin ensures a queue is not reclaimed below its deserved share; the `gang` plugin prevents reclaiming a job that would fall below `minAvailable`
+
+### shuffle
+
+The `shuffle` action evicts running pods so they can be rescheduled by the next scheduling cycle, enabling better bin-packing over time. It is useful for rebalancing workloads after cluster topology changes or node scale-up events.
+
+**Key behavior** (`pkg/scheduler/actions/shuffle/shuffle.go`):
+- Collects all running tasks across all jobs
+- Calls `ssn.VictimTasks(tasks)` — plugins decide which tasks are candidates for eviction
+- Evicts selected victims; they will be rescheduled in the next cycle
+
+## Plugin hooks and the Session
+
+Actions do not embed scheduling logic directly. Instead, they call functions registered on the Session by plugins. This decouples the action pipeline from specific scheduling policies.
+
+| Session hook | Used by | Purpose |
+|-------------|---------|---------|
+| `QueueOrderFn` | allocate, enqueue, reclaim | Order queues for round-robin fair allocation |
+| `JobOrderFn` | allocate, preempt, reclaim | Order jobs within a queue |
+| `TaskOrderFn` | allocate, preempt, backfill | Order tasks within a job |
+| `JobEnqueueable` | enqueue | Gate PodGroup admission |
+| `JobValid` | allocate, preempt, backfill, reclaim | Validate job before scheduling (gang check) |
+| `JobReady` | allocate | Check if a job has met `minAvailable` |
+| `JobStarving` | preempt, reclaim | Check if a job has unmet resource requests |
+| `PredicateFn` | allocate, preempt, reclaim | Filter nodes for a task |
+| `NodeOrderFn` | allocate, backfill | Score nodes for a task |
+| `Preemptable` | preempt | Select victim tasks for eviction |
+| `Reclaimable` | reclaim | Select reclaimable tasks across queues |
+| `VictimTasks` | shuffle | Select tasks to evict for rebalancing |
+
+## Default configuration
+
+The default Volcano scheduler configuration uses `enqueue`, `allocate`, and `backfill` with a standard plugin set:
+
+```yaml
+actions: "enqueue, allocate, backfill"
+tiers:
+  - plugins:
+      - name: priority
+      - name: gang
+        enablePreemptable: false
+      - name: conformance
+  - plugins:
+      - name: overcommit
+      - name: drf
+        enablePreemptable: false
+      - name: predicates
+      - name: proportion
+      - name: nodeorder
+      - name: binpack
+```
+
+## Customizing the action chain
+
+You can extend the action chain in the scheduler ConfigMap to enable preemption and reclamation:
+
+```yaml
+actions: "enqueue, allocate, backfill, preempt, reclaim"
+tiers:
+  - plugins:
+      - name: priority
+      - name: gang
+        enablePreemptable: true   # allow gang jobs to be preempted
+      - name: conformance
+  - plugins:
+      - name: overcommit
+      - name: drf
+      - name: predicates
+      - name: proportion
+      - name: nodeorder
+      - name: binpack
+```
+
+<Tip>
+Order matters. Actions run sequentially. Placing `preempt` after `allocate` ensures that preemption only runs for tasks that `allocate` could not schedule in the same cycle.
+</Tip>
+
+To add `shuffle` for periodic rebalancing:
+
+```yaml
+actions: "enqueue, allocate, backfill, preempt, reclaim, shuffle"
+```
+
+<Note>
+`shuffle` evicts running pods, which can disrupt ongoing workloads. Use it only when bin-packing efficiency is more important than workload stability.
+</Note>

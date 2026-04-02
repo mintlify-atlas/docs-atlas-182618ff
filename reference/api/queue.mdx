@@ -1,0 +1,197 @@
+---
+title: "Queue API reference"
+description: Full API reference for the scheduling.volcano.sh/v1beta1 Queue resource.
+---
+
+A `Queue` is a cluster-scoped resource that represents a logical pool of capacity within Volcano's scheduler. Jobs are submitted to queues, and the scheduler allocates cluster resources to queues based on their weight, guarantee, and capability settings.
+
+## Resource metadata
+
+| Field | Value |
+|---|---|
+| API group | `scheduling.volcano.sh` |
+| Version | `v1beta1` |
+| Kind | `Queue` |
+| Short names | `q`, `queue-v1beta1` |
+| Namespaced | No (cluster-scoped) |
+
+## QueueSpec
+
+<ParamField path="weight" type="integer">
+  Relative scheduling weight of this queue compared to other queues at the same level. Higher weight means a larger proportional share of cluster resources. Must be between 1 and 65535. Defaults to `1`.
+</ParamField>
+
+<ParamField path="capability" type="ResourceList">
+  Hard upper bound on the total resources this queue may consume at any time. Even if cluster resources are available, the queue will not exceed this limit. Uses standard Kubernetes resource quantity format.
+
+  Example:
+  ```yaml
+  capability:
+    cpu: "100"
+    memory: "200Gi"
+    nvidia.com/gpu: "8"
+  ```
+</ParamField>
+
+<ParamField path="guarantee" type="Guarantee">
+  Minimum resource reservation for this queue. The scheduler will not reclaim resources from this queue below the guaranteed amount, even under pressure from other queues.
+
+  <Expandable title="Guarantee fields">
+    <ParamField path="guarantee.resource" type="ResourceList">
+      The amount of cluster resource reserved for this queue.
+
+      Example:
+      ```yaml
+      guarantee:
+        resource:
+          cpu: "10"
+          memory: "20Gi"
+      ```
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="reclaimable" type="boolean">
+  Whether the resources allocated to this queue can be reclaimed by other queues when they are idle. If `true`, idle resources above the `guarantee` threshold may be lent to other queues and reclaimed later. Defaults to `true` when unset.
+</ParamField>
+
+<ParamField path="parent" type="string">
+  Name of the parent queue for hierarchical queue management. Must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. Maximum 253 characters.
+</ParamField>
+
+<ParamField path="priority" type="integer">
+  Priority of this queue relative to siblings. Higher values are scheduled first and reclaimed last. Must be ≥ 0.
+</ParamField>
+
+<ParamField path="deserved" type="ResourceList">
+  The amount of resources configured by the user for this queue. Resources within this amount can be shared with other queues and reclaimed back.
+</ParamField>
+
+<ParamField path="dequeueStrategy" type="string">
+  Strategy for selecting jobs to schedule from this queue. Valid values:
+
+  | Value | Description |
+  |---|---|
+  | `traverse` (default) | Skip jobs at the head of the queue if they cannot be scheduled; continue to later jobs |
+  | `fifo` | Strict FIFO; if the head job cannot be scheduled, no other jobs in the queue are attempted |
+</ParamField>
+
+<ParamField path="affinity" type="Affinity">
+  Node group affinity/anti-affinity rules that constrain which nodes jobs from this queue may be placed on.
+
+  <Expandable title="Affinity fields">
+    <ParamField path="affinity.nodeGroupAffinity" type="NodeGroupAffinity">
+      Affinity rules targeting specific node groups.
+
+      - `requiredDuringSchedulingIgnoredDuringExecution` — hard requirement; pods must land on nodes in the listed node groups.
+      - `preferredDuringSchedulingIgnoredDuringExecution` — soft preference; scheduler prefers the listed node groups.
+    </ParamField>
+
+    <ParamField path="affinity.nodeGroupAntiAffinity" type="NodeGroupAntiAffinity">
+      Anti-affinity rules avoiding specific node groups.
+
+      - `requiredDuringSchedulingIgnoredDuringExecution` — hard requirement; pods must not land on nodes in the listed node groups.
+      - `preferredDuringSchedulingIgnoredDuringExecution` — soft preference; scheduler avoids the listed node groups.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="type" type="string">
+  An optional label indicating the type of queue. Maximum 253 characters. Used for informational purposes.
+</ParamField>
+
+<ParamField path="extendClusters" type="Cluster[]">
+  List of external clusters to which jobs in this queue may be dispatched (multi-cluster scheduling).
+
+  <Expandable title="Cluster fields">
+    <ParamField path="extendClusters[].name" type="string">Name of the external cluster.</ParamField>
+    <ParamField path="extendClusters[].weight" type="integer">Relative dispatch weight for this cluster.</ParamField>
+    <ParamField path="extendClusters[].capacity" type="ResourceList">Available capacity in this cluster.</ParamField>
+  </Expandable>
+</ParamField>
+
+## QueueStatus
+
+<ResponseField name="state" type="string">
+  Current state of the queue. One of:
+
+  | Value | Description |
+  |---|---|
+  | `Open` | Queue is accepting new jobs |
+  | `Closing` | Queue is transitioning to `Closed`; no new jobs accepted |
+  | `Closed` | Queue is closed; no new jobs accepted |
+  | `Unknown` | Queue state cannot be determined |
+</ResponseField>
+
+<ResponseField name="pending" type="integer">
+  Number of PodGroups in this queue with phase `Pending`.
+</ResponseField>
+
+<ResponseField name="running" type="integer">
+  Number of PodGroups in this queue with phase `Running`.
+</ResponseField>
+
+<ResponseField name="inqueue" type="integer">
+  Number of PodGroups in this queue with phase `Inqueue` (admitted to the queue, waiting to be scheduled onto nodes).
+</ResponseField>
+
+<ResponseField name="unknown" type="integer">
+  Number of PodGroups in this queue with phase `Unknown`.
+</ResponseField>
+
+<ResponseField name="completed" type="integer">
+  Number of PodGroups in this queue with phase `Completed`.
+</ResponseField>
+
+<ResponseField name="allocated" type="ResourceList">
+  Total resources currently allocated to running jobs in this queue.
+</ResponseField>
+
+<ResponseField name="reservation.nodes" type="string[]">
+  Nodes locked for resource reservation for this queue.
+</ResponseField>
+
+<ResponseField name="reservation.resource" type="ResourceList">
+  Total idle resources across locked nodes reserved for this queue.
+</ResponseField>
+
+## Example
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: high-priority
+spec:
+  # 10x the weight of the default queue
+  weight: 10
+
+  # Hard cap: never exceed 64 CPUs and 128 Gi memory
+  capability:
+    cpu: "64"
+    memory: "128Gi"
+    nvidia.com/gpu: "8"
+
+  # Always reserve at least 8 CPUs and 16 Gi memory
+  guarantee:
+    resource:
+      cpu: "8"
+      memory: "16Gi"
+
+  # Allow other queues to reclaim resources above the guarantee
+  reclaimable: true
+
+  # Higher priority than sibling queues
+  priority: 100
+
+  # Traverse mode: skip blocked jobs, don't hold up the queue
+  dequeueStrategy: traverse
+```
+
+<Note>
+Queues are cluster-scoped. All namespaces share the same set of queues. When a `Job` or `PodGroup` references a queue that does not exist, it will not be scheduled.
+</Note>
+
+<Tip>
+Use `vqueues` or `vcctl queue list` to inspect the live status of your queues, including pending, running, and inqueue PodGroup counts.
+</Tip>

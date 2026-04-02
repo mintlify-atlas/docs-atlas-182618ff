@@ -1,0 +1,218 @@
+---
+title: "Running TensorFlow Jobs"
+description: Submit distributed TensorFlow training jobs on Kubernetes using Volcano.
+keywords: ["tensorflow", "distributed training", "volcano", "kubernetes", "parameter server", "TF_CONFIG"]
+---
+
+Volcano supports distributed TensorFlow workloads through two approaches: native Volcano Jobs with the `env` and `svc` plugins, or via the [Kubeflow Training Operator](https://github.com/kubeflow/training-operator) with Volcano as the scheduler.
+
+## Integration approaches
+
+<Tabs>
+  <Tab title="Native Volcano Job">
+    Use a Volcano Job directly with the `env` and `svc` plugins. The `svc` plugin creates a headless Kubernetes service so each pod can resolve its peers by DNS name. The `env` plugin exposes `VK_TASK_INDEX` so containers know their replica index within the task group.
+
+    You construct `TF_CONFIG` in your container's startup command by reading the host files Volcano writes to `/etc/volcano/<task-name>.host`.
+  </Tab>
+  <Tab title="Kubeflow Training Operator">
+    Deploy the [TFJob CRD](https://www.kubeflow.org/docs/components/training/tftraining/) from the Kubeflow Training Operator and set `schedulerName: volcano` in each replica's pod template. Volcano handles gang scheduling while the Training Operator manages `TF_CONFIG` injection and lifecycle.
+  </Tab>
+</Tabs>
+
+## How Volcano injects host information
+
+When the `svc` plugin is enabled, Volcano writes a file to `/etc/volcano/<task-name>.host` inside every pod. Each line in the file contains the DNS hostname of one replica in that task group. Your startup script reads this file to build the `TF_CONFIG` cluster spec or equivalent `--ps_hosts` / `--worker_hosts` arguments.
+
+The `env` plugin additionally sets:
+
+| Variable | Description |
+|----------|-------------|
+| `VK_TASK_INDEX` | Zero-based index of this replica within its task group |
+
+## Native Volcano Job example
+
+The following job runs distributed MNIST training with one parameter server and two workers.
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: tensorflow-dist-mnist
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  plugins:
+    env: []
+    svc: []
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  queue: default
+  tasks:
+    - replicas: 1
+      name: ps
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/dist-mnist-tf-example:0.0.1
+              command:
+                - sh
+                - -c
+                - |
+                  PS_HOST=`cat /etc/volcano/ps.host | sed 's/$/&:2222/g' | sed 's/^/"/;s/$/"/' | tr "\n" ","`;
+                  WORKER_HOST=`cat /etc/volcano/worker.host | sed 's/$/&:2222/g' | sed 's/^/"/;s/$/"/' | tr "\n" ","`;
+                  export TF_CONFIG="{\"cluster\":{\"ps\":[${PS_HOST}],\"worker\":[${WORKER_HOST}]},\"task\":{\"type\":\"ps\",\"index\":${VK_TASK_INDEX}},\"environment\":\"cloud\"}";
+                  python /var/tf_dist_mnist/dist_mnist.py
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+              resources: {}
+          restartPolicy: Never
+    - replicas: 2
+      name: worker
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/dist-mnist-tf-example:0.0.1
+              command:
+                - sh
+                - -c
+                - |
+                  PS_HOST=`cat /etc/volcano/ps.host | sed 's/$/&:2222/g' | sed 's/^/"/;s/$/"/' | tr "\n" ","`;
+                  WORKER_HOST=`cat /etc/volcano/worker.host | sed 's/$/&:2222/g' | sed 's/^/"/;s/$/"/' | tr "\n" ","`;
+                  export TF_CONFIG="{\"cluster\":{\"ps\":[${PS_HOST}],\"worker\":[${WORKER_HOST}]},\"task\":{\"type\":\"worker\",\"index\":${VK_TASK_INDEX}},\"environment\":\"cloud\"}";
+                  python /var/tf_dist_mnist/dist_mnist.py
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+              resources: {}
+          restartPolicy: Never
+```
+
+<Note>
+The `TaskCompleted` policy on the `worker` task marks the job complete when all workers finish. The parameter server (ps) does not terminate on its own in TF 1.x parameter-server training, so it is not given the `TaskCompleted` policy.
+</Note>
+
+## TF benchmark example (parameter server)
+
+The following example demonstrates the parameter server pattern for the TensorFlow CNN benchmark:
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: tensorflow-benchmark
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  plugins:
+    env: []
+    svc: []
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  tasks:
+    - replicas: 1
+      name: ps
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/example-tf:0.0.1
+              workingDir: /opt/tf-benchmarks/scripts/tf_cnn_benchmarks
+              command:
+                - sh
+                - -c
+                - |
+                  PS_HOST=`cat /etc/volcano/ps.host | sed 's/$/&:2222/g' | tr "\n" ","`;
+                  WORKER_HOST=`cat /etc/volcano/worker.host | sed 's/$/&:2222/g' | tr "\n" ","`;
+                  python tf_cnn_benchmarks.py --batch_size=32 --model=resnet50 \
+                    --variable_update=parameter_server --job_name=ps \
+                    --task_index=${VK_TASK_INDEX} \
+                    --ps_hosts=${PS_HOST} --worker_hosts=${WORKER_HOST}
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+              resources: {}
+          restartPolicy: OnFailure
+    - replicas: 2
+      name: worker
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/example-tf:0.0.1
+              workingDir: /opt/tf-benchmarks/scripts/tf_cnn_benchmarks
+              command:
+                - sh
+                - -c
+                - |
+                  PS_HOST=`cat /etc/volcano/ps.host | sed 's/$/&:2222/g' | tr "\n" ","`;
+                  WORKER_HOST=`cat /etc/volcano/worker.host | sed 's/$/&:2222/g' | tr "\n" ","`;
+                  python tf_cnn_benchmarks.py --batch_size=32 --model=resnet50 \
+                    --variable_update=parameter_server --job_name=worker \
+                    --task_index=${VK_TASK_INDEX} \
+                    --ps_hosts=${PS_HOST} --worker_hosts=${WORKER_HOST}
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+              resources: {}
+          restartPolicy: OnFailure
+```
+
+## Using with kubeflow/training-operator
+
+Set `schedulerName: volcano` in each replica's pod template spec to use Volcano for scheduling while the Training Operator manages the `TFJob` lifecycle and `TF_CONFIG` injection:
+
+```yaml
+apiVersion: kubeflow.org/v1
+kind: TFJob
+metadata:
+  name: tfjob-volcano
+spec:
+  tfReplicaSpecs:
+    PS:
+      replicas: 1
+      template:
+        spec:
+          schedulerName: volcano
+          containers:
+            - name: tensorflow
+              image: your-tf-image:latest
+    Worker:
+      replicas: 2
+      template:
+        spec:
+          schedulerName: volcano
+          containers:
+            - name: tensorflow
+              image: your-tf-image:latest
+```
+
+<Tip>
+When using the Training Operator, Volcano automatically creates a PodGroup for the TFJob. Gang scheduling ensures all PS and worker pods are allocated before any of them start, preventing the common deadlock where workers start but the parameter server is not yet scheduled.
+</Tip>
+
+## Checking job status
+
+```bash
+# List Volcano jobs
+kubectl get vcjob
+
+# Describe a job
+kubectl describe vcjob tensorflow-dist-mnist
+
+# Stream logs from the parameter server
+kubectl logs -f tensorflow-dist-mnist-ps-0
+
+# Stream logs from a worker
+kubectl logs -f tensorflow-dist-mnist-worker-0
+```

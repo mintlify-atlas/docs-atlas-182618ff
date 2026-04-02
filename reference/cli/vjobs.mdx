@@ -1,0 +1,179 @@
+---
+title: "vjobs"
+description: List and inspect Volcano jobs using the vjobs standalone command.
+---
+
+The `vjobs` command lists Volcano `Job` resources in one or all namespaces and can show detailed information about a specific job including its spec, status, and events. It is a standalone binary. Alternatively, use `vcctl job list` or `vcctl job view` for the same functionality via the `vcctl` CLI.
+
+## Synopsis
+
+```bash
+vjobs [flags]
+```
+
+## Flags
+
+<ResponseField name="--name, -n" type="string">
+  The name of a specific job to inspect. When provided, the command prints full details for that job including spec, status counters, and Kubernetes events. When omitted, all jobs in the target namespace are listed in tabular form.
+</ResponseField>
+
+<ResponseField name="--namespace, -N" type="string">
+  Namespace to query. Defaults to `default`. Ignored when `--all-namespaces` is set.
+</ResponseField>
+
+<ResponseField name="--all-namespaces" type="boolean">
+  List jobs across all namespaces. When set, a `NAMESPACE` column is prepended to the output table.
+</ResponseField>
+
+<ResponseField name="--scheduler, -S" type="string">
+  Filter the job list to only show jobs scheduled by the specified scheduler name.
+</ResponseField>
+
+<ResponseField name="--selector" type="string">
+  Fuzzy match on job name. Only jobs whose name contains the provided string are shown.
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file.
+</ResponseField>
+
+## Output columns
+
+When listing jobs (no `--name` flag), the following columns are displayed:
+
+| Column | Description |
+|---|---|
+| `NAME` | Job name |
+| `Creation` | Creation date (`YYYY-MM-DD`) |
+| `Phase` | Current job phase (e.g., `Running`, `Completed`, `Failed`) |
+| `JobType` | Job type label from `batch.volcano.sh/job-type`; defaults to `Batch` if unset |
+| `Replicas` | Total number of task replicas across all tasks |
+| `Min` | `status.minAvailable` — minimum pods required for the job to run |
+| `Pending` | Number of pods in Pending state |
+| `Running` | Number of pods in Running state |
+| `Succeeded` | Number of pods in Succeeded state |
+| `Failed` | Number of pods in Failed state |
+| `Unknown` | Number of pods in Unknown state |
+| `RetryCount` | Number of times the job has been retried |
+
+When `--all-namespaces` is set, a `NAMESPACE` column is prepended before `NAME`.
+
+## Detailed view (single job)
+
+When `--name` is provided, the command prints a structured description of the job:
+
+```
+Name:           <name>
+Namespace:      <namespace>
+Labels:         <labels or <none>>
+Annotations:    <annotations or <none>>
+API Version:    batch.volcano.sh/v1alpha1
+Kind:           Job
+
+Metadata:
+  Creation Timestamp:  <timestamp>
+  Generation:          <generation>
+  Resource Version:    <version>
+  UID:                 <uid>
+
+Spec:
+  Min Available:     <minAvailable>
+  Plugins:
+    Env:  <env plugin args>
+    Ssh:  <ssh plugin args>
+  Scheduler Name:    <schedulerName>
+  Tasks:
+    Name:      <task name>
+    Replicas:  <replicas>
+    Template:
+      ...
+
+Status:
+  Running:       <count>
+  Pending:       <count>
+  Succeeded:     <count>
+  Failed:        <count>
+  Terminating:   <count>
+  Unknown:       <count>
+  RetryCount:    <count>
+  Min Available: <count>
+  Version:       <version>
+  State:
+    Phase: <phase>
+
+Events:
+  Type     Reason    Age    From       Message
+  -------  -------   -----  -------    -------
+  Normal   Enqueued  2m     scheduler  Job enqueued
+```
+
+## Examples
+
+<Steps>
+  <Step title="List all jobs in the default namespace">
+    ```bash
+    vjobs
+    ```
+
+    Example output:
+
+    ```
+    NAME            Creation     Phase      JobType  Replicas  Min  Pending  Running  Succeeded  Failed  Unknown  RetryCount
+    train-resnet    2026-03-10   Running    Batch    4         2    0        4        0          0       0        0
+    preprocess-v2   2026-03-09   Completed  Batch    2         1    0        0        2          0       0        0
+    failed-job      2026-03-08   Failed     Batch    1         1    0        0        0          1       0        2
+    ```
+  </Step>
+
+  <Step title="List jobs in a specific namespace">
+    ```bash
+    vjobs --namespace ml-team
+    ```
+  </Step>
+
+  <Step title="List jobs across all namespaces">
+    ```bash
+    vjobs --all-namespaces
+    ```
+
+    Example output:
+
+    ```
+    NAMESPACE     NAME            Creation     Phase    JobType  Replicas  Min  Pending  Running  Succeeded  Failed  Unknown  RetryCount
+    default       train-resnet    2026-03-10   Running  Batch    4         2    0        4        0          0       0        0
+    ml-team       finetune-gpt    2026-03-11   Running  Batch    8         4    2        6        0          0       0        0
+    ```
+  </Step>
+
+  <Step title="Filter by scheduler">
+    Show only jobs managed by a custom scheduler:
+
+    ```bash
+    vjobs --scheduler my-scheduler
+    ```
+  </Step>
+
+  <Step title="Fuzzy filter by job name">
+    Show only jobs whose name contains `train`:
+
+    ```bash
+    vjobs --selector train
+    ```
+  </Step>
+
+  <Step title="Inspect a specific job">
+    Show full details for a single job, including events:
+
+    ```bash
+    vjobs --name train-resnet --namespace ml-team
+    ```
+  </Step>
+</Steps>
+
+<Note>
+If no jobs exist in the target namespace, the command prints `No resources found` and exits successfully.
+</Note>

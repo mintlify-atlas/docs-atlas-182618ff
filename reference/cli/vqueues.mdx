@@ -1,0 +1,280 @@
+---
+title: "vqueues, vcancel, vsuspend, vresume"
+description: List Volcano queues and manage job lifecycle with these standalone commands.
+---
+
+This page documents four standalone Volcano CLI binaries: `vqueues` for listing queues, and `vcancel`, `vsuspend`, and `vresume` for controlling job lifecycle transitions. These are separate binaries (not subcommands of `vcctl`). Equivalent functionality is also available as `vcctl queue` and `vcctl job` subcommands.
+
+---
+
+## vqueues
+
+List `scheduling.volcano.sh/v1beta1` Queue resources on the cluster.
+
+### Synopsis
+
+```bash
+vqueues [flags]
+```
+
+### Flags
+
+<ResponseField name="--name, -n" type="string">
+  The name of a specific queue to retrieve. When provided, only that queue is shown. When omitted, all queues are listed.
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file.
+</ResponseField>
+
+### Output columns
+
+| Column | Description |
+|---|---|
+| `NAME` | Queue name |
+| `Weight` | Relative scheduling weight (`spec.weight`) |
+| `State` | Queue state: `Open`, `Closed`, `Closing`, or `Unknown` |
+| `Inqueue` | Number of PodGroups in `Inqueue` state |
+| `Pending` | Number of PodGroups in `Pending` state |
+| `Running` | Number of PodGroups in `Running` state |
+| `Unknown` | Number of PodGroups in `Unknown` state |
+
+### Examples
+
+<Steps>
+  <Step title="List all queues">
+    ```bash
+    vqueues
+    ```
+
+    Example output:
+
+    ```
+    Name                     Weight  State   Inqueue  Pending  Running  Unknown
+    default                  1       Open    0        2        5        0
+    high-priority            10      Open    1        0        3        0
+    batch-queue              5       Closed  0        0        0        0
+    ```
+  </Step>
+
+  <Step title="Inspect a single queue">
+    ```bash
+    vqueues --name high-priority
+    ```
+  </Step>
+
+  <Step title="Use a specific kubeconfig">
+    ```bash
+    vqueues --kubeconfig /home/user/.kube/prod-config
+    ```
+  </Step>
+</Steps>
+
+<Note>
+Queues are cluster-scoped resources (not namespaced). The `--namespace` flag does not apply to `vqueues`.
+</Note>
+
+---
+
+## vcancel
+
+Cancel (delete) a running Volcano job.
+
+### Synopsis
+
+```bash
+vcancel [flags]
+```
+
+Canceling a job deletes the `batch.volcano.sh/v1alpha1` Job resource. All associated pods are evicted and the job cannot be resumed after cancellation.
+
+### Flags
+
+<ResponseField name="--name, -n" type="string" required>
+  The name of the job to cancel. This flag is mandatory.
+</ResponseField>
+
+<ResponseField name="--namespace, -N" type="string">
+  The namespace of the job. Defaults to `default`.
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file.
+</ResponseField>
+
+### Output
+
+On success:
+
+```
+cancel job <job-name> successfully
+```
+
+If `--name` is not provided:
+
+```
+job name is mandatory to cancel a particular job
+```
+
+### Examples
+
+```bash
+# Cancel a job in the default namespace
+vcancel --name train-resnet
+
+# Cancel a job in a specific namespace
+vcancel --name train-resnet --namespace ml-team
+```
+
+<Warning>
+Cancellation is irreversible. The Job resource is deleted from the cluster. Use `vsuspend` if you want to pause the job and resume it later.
+</Warning>
+
+---
+
+## vsuspend
+
+Suspend a running Volcano job by issuing an `AbortJob` command.
+
+### Synopsis
+
+```bash
+vsuspend [flags]
+```
+
+Suspending a job issues an `AbortJob` command to the Volcano controller, which evicts all running pods but preserves the Job resource. The job can later be resumed with `vresume`.
+
+### Flags
+
+<ResponseField name="--name, -n" type="string" required>
+  The name of the job to suspend. This flag is mandatory.
+</ResponseField>
+
+<ResponseField name="--namespace, -N" type="string">
+  The namespace of the job. Defaults to `default`.
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file.
+</ResponseField>
+
+### Output
+
+If `--name` is not provided:
+
+```
+job name is mandatory to suspend a particular job
+```
+
+On success, the command exits without output (the bus `Command` object is created in the cluster).
+
+### Examples
+
+```bash
+# Suspend a job in the default namespace
+vsuspend --name train-resnet
+
+# Suspend a job in a specific namespace
+vsuspend --name train-resnet --namespace ml-team
+```
+
+<Tip>
+After suspending, the job transitions to the `Aborted` phase. Use `vjobs --name train-resnet` to verify the phase change.
+</Tip>
+
+---
+
+## vresume
+
+Resume a suspended (aborted) Volcano job by issuing a `ResumeJob` command.
+
+### Synopsis
+
+```bash
+vresume [flags]
+```
+
+Resuming a job issues a `ResumeJob` command to the Volcano controller, which recreates the job's pods and transitions the job back to a running state.
+
+### Flags
+
+<ResponseField name="--name, -n" type="string" required>
+  The name of the job to resume. This flag is mandatory.
+</ResponseField>
+
+<ResponseField name="--namespace, -N" type="string">
+  The namespace of the job. Defaults to `default`.
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file.
+</ResponseField>
+
+### Output
+
+If `--name` is not provided:
+
+```
+job name is mandatory to resume a particular job
+```
+
+On success, the command exits without output (the bus `Command` object is created in the cluster).
+
+### Examples
+
+```bash
+# Resume a suspended job in the default namespace
+vresume --name train-resnet
+
+# Resume a job in a specific namespace
+vresume --name train-resnet --namespace ml-team
+```
+
+---
+
+## Job lifecycle summary
+
+The following diagram shows how `vsuspend`, `vresume`, and `vcancel` relate to job phases:
+
+<Steps>
+  <Step title="Submit a job">
+    ```bash
+    vsub --name my-job --replicas 4 --min 2
+    ```
+    Job enters `Pending` → `Running`.
+  </Step>
+  <Step title="Suspend the job">
+    ```bash
+    vsuspend --name my-job
+    ```
+    Job transitions to `Aborting` → `Aborted`. Pods are evicted.
+  </Step>
+  <Step title="Resume the job">
+    ```bash
+    vresume --name my-job
+    ```
+    Job transitions back to `Pending` → `Running`.
+  </Step>
+  <Step title="Cancel the job">
+    ```bash
+    vcancel --name my-job
+    ```
+    Job resource is deleted. This action is irreversible.
+  </Step>
+</Steps>

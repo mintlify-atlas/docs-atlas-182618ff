@@ -1,0 +1,140 @@
+---
+title: "Running MPI Jobs"
+description: Submit distributed MPI workloads using Volcano's mpi plugin.
+keywords: ["mpi", "openmpi", "volcano", "kubernetes", "distributed computing", "mpiexec", "hpc"]
+---
+
+Volcano's `mpi` plugin automates the configuration required to run MPI workloads. It sets up the host list that `mpiexec` needs to discover worker processes, and forces the `ssh` and `svc` plugins to enable inter-pod SSH connectivity.
+
+## How the mpi plugin works
+
+When you declare `mpi` in the `plugins` field of a Volcano Job, the plugin:
+
+- Forces the `ssh` and `svc` plugins to be enabled
+- Sets the `MPI_HOST` environment variable on the master (launcher) pod, containing the comma-separated DNS hostnames of all worker replicas
+- Writes a hostfile to `/etc/volcano/<worker-task-name>.host` on all pods, with one hostname per line
+- Opens the SSH port on all containers so the master can reach workers via `mpiexec`
+
+The master pod reads `MPI_HOST` (or the hostfile at `/etc/volcano/<worker-task-name>.host`) and passes it to `mpiexec --host` to distribute work across the worker pods.
+
+## Job structure
+
+An MPI Volcano Job has two task types:
+
+| Task | Replicas | Role |
+|------|----------|------|
+| launcher (master) | 1 | Runs `mpiexec` to distribute work |
+| worker | N | Runs `sshd` and waits for tasks from the launcher |
+
+<Note>
+If the `gang` plugin is enabled, `minAvailable` must equal the number of worker replicas. This ensures Volcano schedules all workers before the launcher starts running `mpiexec`.
+</Note>
+
+## Plugin parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `--master` | string | `master` | Name of the launcher task |
+| `--worker` | string | `worker` | Name of the worker task |
+| `--port` | string | `22` | SSH port opened on all containers |
+
+<Warning>
+If you set a custom `--port`, configure your `sshd` daemon inside the container to listen on the same port number.
+</Warning>
+
+## Example
+
+The following job runs an MPI hello world program with one launcher and two workers.
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: lm-mpi-job
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  plugins:
+    mpi:
+      - "--master=mpimaster"
+      - "--worker=mpiworker"
+      - "--port=22"
+  tasks:
+    - replicas: 1
+      name: mpimaster
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: mpimaster
+              image: volcanosh/example-mpi:0.0.3
+              workingDir: /home
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  mkdir -p /var/run/sshd; /usr/sbin/sshd;
+                  mpiexec --allow-run-as-root --host ${MPI_HOST} -np 2 mpi_hello_world;
+          restartPolicy: OnFailure
+    - replicas: 2
+      name: mpiworker
+      template:
+        spec:
+          containers:
+            - name: mpiworker
+              image: volcanosh/example-mpi:0.0.3
+              workingDir: /home
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  mkdir -p /var/run/sshd; /usr/sbin/sshd -D;
+          restartPolicy: OnFailure
+```
+
+### What the launcher does
+
+The launcher starts `sshd` and then calls `mpiexec`. The `MPI_HOST` variable injected by the plugin contains a comma-separated list of worker hostnames that `mpiexec --host` accepts directly:
+
+```bash
+mpiexec --allow-run-as-root --host ${MPI_HOST} -np 2 mpi_hello_world
+```
+
+### What the workers do
+
+Each worker starts `sshd` in the foreground (`sshd -D`) and waits for the launcher to connect and dispatch work. Workers do not call `mpiexec` themselves.
+
+## Using the hostfile
+
+As an alternative to `${MPI_HOST}`, you can reference the hostfile Volcano writes at `/etc/volcano/<worker-task-name>.host`. Each line contains one hostname.
+
+```bash
+MPI_HOST=$(cat /etc/volcano/mpiworker.host | tr "\n" ",")
+mpiexec --allow-run-as-root --host ${MPI_HOST} -np 2 mpi_hello_world
+```
+
+## SSH key distribution
+
+The `ssh` plugin (forced on by the `mpi` plugin) automatically generates SSH key pairs and distributes them to all pods in the job. This allows the launcher to connect to workers without manual key setup.
+
+<Tip>
+Ensure your container image has `openssh-server` installed (providing `/usr/sbin/sshd`) and `openssh-client` for the launcher. The `volcanosh/example-mpi` image includes both.
+</Tip>
+
+## Checking job status
+
+```bash
+# List Volcano jobs
+kubectl get vcjob
+
+# Describe the job
+kubectl describe vcjob lm-mpi-job
+
+# Check launcher logs (shows mpiexec output)
+kubectl logs lm-mpi-job-mpimaster-0
+
+# Check a worker pod's status
+kubectl logs lm-mpi-job-mpiworker-0
+```

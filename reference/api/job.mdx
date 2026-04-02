@@ -1,0 +1,345 @@
+---
+title: "Job API reference"
+description: Full API reference for the batch.volcano.sh/v1alpha1 Job resource.
+---
+
+The `Job` resource is the primary workload abstraction in Volcano. It groups one or more `TaskSpec` definitions, each of which manages a set of pods. Volcano's gang-scheduling ensures that a job's pods are scheduled atomically once the minimum availability threshold is met.
+
+## Resource metadata
+
+| Field | Value |
+|---|---|
+| API group | `batch.volcano.sh` |
+| Version | `v1alpha1` |
+| Kind | `Job` |
+| Short names | `vcjob`, `vj` |
+| Namespaced | Yes |
+
+## JobSpec
+
+<ParamField path="schedulerName" type="string">
+  The scheduler responsible for placing this job's pods. Serves as the default value for `tasks[*].template.spec.schedulerName`. Maximum 63 characters. Defaults to `volcano`.
+</ParamField>
+
+<ParamField path="minAvailable" type="integer">
+  Minimum number of pods that must be available for the job to be considered running (gang-scheduling threshold). Must be ≥ 0. Defaults to the sum of all task replicas.
+</ParamField>
+
+<ParamField path="tasks" type="TaskSpec[]" required>
+  List of task specifications. At least one task must be defined. Each task describes a group of homogeneous pods.
+
+  <Expandable title="TaskSpec fields">
+    <ParamField path="tasks[].name" type="string">
+      Name of the task. Must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`. Maximum 63 characters.
+    </ParamField>
+
+    <ParamField path="tasks[].replicas" type="integer">
+      Number of pod replicas for this task. Must be ≥ 0.
+    </ParamField>
+
+    <ParamField path="tasks[].minAvailable" type="integer">
+      Minimum available pods required for this specific task. Must be ≥ 0. Defaults to the task's `replicas` value.
+    </ParamField>
+
+    <ParamField path="tasks[].template" type="PodTemplateSpec">
+      Standard Kubernetes `PodTemplateSpec` describing the pod to create for this task.
+    </ParamField>
+
+    <ParamField path="tasks[].policies" type="LifecyclePolicy[]">
+      Task-level lifecycle policies. These override job-level `policies` for pods belonging to this task.
+    </ParamField>
+
+    <ParamField path="tasks[].topologyPolicy" type="string">
+      NUMA topology policy for this task's pods. Valid values: `none`, `best-effort`, `restricted`, `single-numa-node`.
+    </ParamField>
+
+    <ParamField path="tasks[].maxRetry" type="integer">
+      Maximum number of retries before marking this task failed. Must be ≥ 0. Defaults to `3`.
+    </ParamField>
+
+    <ParamField path="tasks[].dependsOn" type="DependsOn">
+      Declares tasks that must reach a target state before this task is scheduled.
+
+      <Expandable title="DependsOn fields">
+        <ParamField path="tasks[].dependsOn.name" type="string[]">
+          Names of tasks this task depends on.
+        </ParamField>
+
+        <ParamField path="tasks[].dependsOn.iteration" type="string">
+          Whether `any` or `all` dependent tasks must reach the target state. Valid values: `any`, `all`.
+        </ParamField>
+      </Expandable>
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="policies" type="LifecyclePolicy[]">
+  Job-level lifecycle policies applied to all tasks unless overridden by a task's own `policies`. Each policy maps an event (or exit code) to an action with an optional timeout.
+
+  <Expandable title="LifecyclePolicy fields">
+    <ParamField path="policies[].event" type="string">
+      The event that triggers this policy. One of: `*` (any), `PodFailed`, `PodEvicted`, `PodPending`, `PodRunning`, `Unknown`, `TaskCompleted`, `TaskFailed`.
+    </ParamField>
+
+    <ParamField path="policies[].events" type="string[]">
+      Multiple events that all trigger the same action. Mutually exclusive with `event`.
+    </ParamField>
+
+    <ParamField path="policies[].exitCode" type="integer">
+      Container exit code that triggers this policy. Mutually exclusive with `event`/`events`.
+    </ParamField>
+
+    <ParamField path="policies[].action" type="string">
+      Action to take when the event fires. One of: `AbortJob`, `RestartJob`, `RestartTask`, `RestartPod`, `RestartPartition`, `TerminateJob`, `CompleteJob`, `ResumeJob`.
+    </ParamField>
+
+    <ParamField path="policies[].timeout" type="Duration">
+      Grace period before the action is applied. Defaults to immediate (`nil`). Example: `"30s"`, `"5m"`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="volumes" type="VolumeSpec[]">
+  Volumes to mount on the job. Each entry references a PVC by name or defines an inline PVC spec.
+
+  <Expandable title="VolumeSpec fields">
+    <ParamField path="volumes[].mountPath" type="string" required>
+      Path inside the container where the volume is mounted. Must not contain `:`. Minimum length 1.
+    </ParamField>
+
+    <ParamField path="volumes[].volumeClaimName" type="string">
+      Name of an existing `PersistentVolumeClaim` to mount. Maximum 253 characters.
+    </ParamField>
+
+    <ParamField path="volumes[].volumeClaim" type="PersistentVolumeClaimSpec">
+      Inline PVC spec. Used to dynamically provision a PVC alongside the job.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="plugins" type="map[string]string[]">
+  Plugins to enable for the job. Keys are plugin names; values are plugin arguments. Common plugins:
+
+  | Plugin | Description |
+  |---|---|
+  | `env` | Injects environment variables for inter-pod communication (e.g., `VC_TASK_INDEX`). |
+  | `ssh` | Generates SSH keys and injects them into task pods for passwordless SSH. |
+  | `svc` | Creates a headless `Service` for each task to enable DNS-based discovery. |
+
+  Example: `{"env": [], "ssh": [], "svc": []}`.
+</ParamField>
+
+<ParamField path="queue" type="string">
+  The queue this job should be submitted to. Must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. Maximum 253 characters. Defaults to `"default"`.
+</ParamField>
+
+<ParamField path="maxRetry" type="integer">
+  Maximum number of times the entire job can be retried before it is marked `Failed`. Must be ≥ 0. Defaults to `3`.
+</ParamField>
+
+<ParamField path="ttlSecondsAfterFinished" type="integer">
+  Seconds after the job finishes (`Completed` or `Failed`) before it is automatically deleted. If `0`, the job is eligible for immediate deletion. If unset, the job is never automatically deleted. Must be ≥ 0.
+</ParamField>
+
+<ParamField path="runningEstimate" type="Duration">
+  User-provided estimate of how long the job will run. Used by some scheduler plugins for preemption decisions. Example: `"2h"`.
+</ParamField>
+
+<ParamField path="priorityClassName" type="string">
+  Name of a `PriorityClass` object that defines the scheduling priority for this job's pods. Maximum 253 characters.
+</ParamField>
+
+<ParamField path="minSuccess" type="integer">
+  Minimum number of pods that must succeed for the job to be considered `Completed`. Must be ≥ 1.
+</ParamField>
+
+<ParamField path="networkTopology" type="NetworkTopologySpec">
+  Network topology constraints for scheduling all job pods within the same topology domain (requires the hyperNode feature).
+
+  <Expandable title="NetworkTopologySpec fields">
+    <ParamField path="networkTopology.mode" type="string">
+      Constraint strictness. `hard` — pods must not cross the specified tier boundary. `soft` — pods prefer to stay within the tier but may cross it. Defaults to `hard`.
+    </ParamField>
+
+    <ParamField path="networkTopology.highestTierAllowed" type="integer">
+      Highest tier index the job is allowed to cross during scheduling. Must be ≥ 0. Mutually exclusive with `highestTierName`.
+    </ParamField>
+
+    <ParamField path="networkTopology.highestTierName" type="string">
+      Highest tier name the job is allowed to cross. Mutually exclusive with `highestTierAllowed`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+## JobStatus
+
+<ResponseField name="state.phase" type="string">
+  Current phase of the job. One of:
+
+  | Phase | Description |
+  |---|---|
+  | `Pending` | Job is queued; not yet scheduled |
+  | `Aborting` | Job is being aborted; pods are being evicted |
+  | `Aborted` | Job has been aborted (suspended) |
+  | `Running` | Minimum available pods are running |
+  | `Restarting` | Job is restarting; pods are being re-created |
+  | `Completing` | Required tasks have completed; clean-up in progress |
+  | `Completed` | All tasks have completed successfully |
+  | `Terminating` | Job is being terminated; pods are being evicted |
+  | `Terminated` | Job ended unexpectedly (e.g., due to an event action) |
+  | `Failed` | Job exhausted its retry budget |
+</ResponseField>
+
+<ResponseField name="state.reason" type="string">
+  CamelCase reason for the last phase transition.
+</ResponseField>
+
+<ResponseField name="state.message" type="string">
+  Human-readable message describing the last phase transition.
+</ResponseField>
+
+<ResponseField name="minAvailable" type="integer">
+  Minimum available pods reflected in the status at the time of the last update.
+</ResponseField>
+
+<ResponseField name="pending" type="integer">
+  Number of pods in `Pending` phase.
+</ResponseField>
+
+<ResponseField name="running" type="integer">
+  Number of pods in `Running` phase.
+</ResponseField>
+
+<ResponseField name="succeeded" type="integer">
+  Number of pods in `Succeeded` phase.
+</ResponseField>
+
+<ResponseField name="failed" type="integer">
+  Number of pods in `Failed` phase.
+</ResponseField>
+
+<ResponseField name="terminating" type="integer">
+  Number of pods in `Terminating` phase.
+</ResponseField>
+
+<ResponseField name="unknown" type="integer">
+  Number of pods in `Unknown` phase.
+</ResponseField>
+
+<ResponseField name="version" type="integer">
+  Current version of the job (incremented on spec changes).
+</ResponseField>
+
+<ResponseField name="retryCount" type="integer">
+  Number of times the job has been retried so far.
+</ResponseField>
+
+<ResponseField name="runningDuration" type="Duration">
+  Elapsed time from when the job entered `Running` to when it completed.
+</ResponseField>
+
+<ResponseField name="controlledResources" type="map[string]string">
+  Resources created by plugins and owned by this job (e.g., Services, ConfigMaps), keyed by resource type.
+</ResponseField>
+
+<ResponseField name="taskStatusCount" type="map[string]TaskState">
+  Per-task pod phase counts. Keys are task names; values contain a `phase` map of `PodPhase → count`.
+</ResponseField>
+
+## Events and actions reference
+
+### Events (`policies[].event`)
+
+| Value | Description |
+|---|---|
+| `*` | Matches any event |
+| `PodFailed` | A pod in the job failed |
+| `PodEvicted` | A pod was evicted |
+| `PodPending` | A pod entered Pending state |
+| `PodRunning` | A pod entered Running state |
+| `Unknown` | Part of the job's pods are unschedulable while others run |
+| `TaskCompleted` | All replicas of a task have succeeded |
+| `TaskFailed` | A task finished unexpectedly |
+
+### Actions (`policies[].action`)
+
+| Value | Description |
+|---|---|
+| `AbortJob` | Evict all pods; preserve the Job resource (suspends the job) |
+| `RestartJob` | Restart the entire job (evict all pods and recreate them) |
+| `RestartTask` | Delete and recreate all pods in the affected task |
+| `RestartPod` | Delete and recreate only the pod that triggered the event |
+| `RestartPartition` | Delete and recreate the partition group of the pod that triggered the event |
+| `TerminateJob` | Evict all pods and permanently terminate the job (cannot be resumed) |
+| `CompleteJob` | Kill unfinished pods and mark the job as `Completed` |
+| `ResumeJob` | Resume an aborted job |
+
+## Example
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: pytorch-dist-train
+  namespace: ml-team
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  queue: high-priority
+  maxRetry: 5
+  ttlSecondsAfterFinished: 3600
+
+  plugins:
+    env: []
+    svc: []
+
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+    - event: "*"
+      action: AbortJob
+      timeout: "5m"
+
+  tasks:
+    - name: master
+      replicas: 1
+      template:
+        spec:
+          containers:
+            - name: pytorch
+              image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+              command: ["python", "train.py", "--role", "master"]
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  cpu: "4"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+          restartPolicy: Never
+
+    - name: worker
+      replicas: 3
+      minAvailable: 2
+      dependsOn:
+        name: ["master"]
+        iteration: all
+      template:
+        spec:
+          containers:
+            - name: pytorch
+              image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+              command: ["python", "train.py", "--role", "worker"]
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  cpu: "4"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+          restartPolicy: Never
+```

@@ -1,0 +1,345 @@
+---
+title: "Network Topology Plugin"
+description: Schedule jobs with awareness of network topology to minimize cross-switch communication for distributed training.
+keywords: ["network topology", "HyperNode", "distributed training", "gang scheduling", "bin packing", "topology aware"]
+---
+
+The `network-topology-aware` plugin schedules jobs with awareness of the physical network topology in your data center. It groups nodes into **HyperNodes** that reflect switch boundaries, then scores placements to minimize cross-switch communication — a critical factor for distributed training performance.
+
+## Why network topology matters
+
+In distributed training (e.g., pipeline parallelism, data parallelism), worker pods exchange large volumes of gradient data every iteration. The communication path between two pods depends on how many switch hops separate their nodes:
+
+- Pods on nodes under the **same leaf switch** communicate at full bandwidth.
+- Pods crossing **spine switches** incur higher latency and lower effective bandwidth.
+- Every additional switch layer further degrades training throughput.
+
+The network topology plugin ensures the scheduler is aware of these boundaries and places workloads within the tightest network domain that has sufficient capacity.
+
+## HyperNode concept
+
+A **HyperNode** is a CRD (`hypernodes.topology.volcano.sh`) that represents a network performance domain — typically a switch or a rack. HyperNodes form a tree hierarchy:
+
+```
+HyperNode-spine (tier 3)
+├── HyperNode-rack0 (tier 2)
+│   ├── HyperNode-leaf0 (tier 1)
+│   │   ├── node0
+│   │   └── node1
+│   └── HyperNode-leaf1 (tier 1)
+│       ├── node2
+│       └── node3
+└── HyperNode-rack1 (tier 2)
+    ├── HyperNode-leaf2 (tier 1)
+    │   ├── node4
+    │   └── node5
+    └── HyperNode-leaf3 (tier 1)
+        ├── node6
+        └── node7
+```
+
+Lower tier numbers represent tighter network proximity. A job constrained to `highestTierAllowed: 1` can only be placed on nodes within a single leaf switch.
+
+## HyperNode CRD
+
+Create HyperNode resources manually or use the HyperNode auto-discovery feature to generate them automatically from your network management system.
+
+### Leaf HyperNode (tier 1)
+
+```yaml
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: leaf0
+spec:
+  tier: 1
+  members:
+    - type: Node
+      selector:
+        exactMatch:
+          name: node0
+    - type: Node
+      selector:
+        exactMatch:
+          name: node1
+```
+
+### Rack HyperNode (tier 2)
+
+```yaml
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: rack0
+spec:
+  tier: 2
+  members:
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: leaf0
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: leaf1
+```
+
+### Spine HyperNode (tier 3)
+
+```yaml
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: spine
+spec:
+  tier: 3
+  members:
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: rack0
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: rack1
+```
+
+## Network topology constraints on jobs
+
+Set `spec.networkTopology` on a Volcano Job to specify placement constraints:
+
+| Field | Values | Description |
+|-------|--------|-------------|
+| `mode` | `hard`, `soft` | `hard`: all pods must fit within the allowed HyperNode tier. `soft`: prefer the tightest domain but allow looser placement. |
+| `highestTierAllowed` | integer | The maximum HyperNode tier within which the job must be placed (only used with `mode: hard`). |
+
+### Hard constraint example
+
+```yaml
+spec:
+  networkTopology:
+    mode: hard
+    highestTierAllowed: 1
+```
+
+This means all pods must land on nodes under the same tier-1 HyperNode (same leaf switch). If no single leaf switch has enough capacity, the job stays pending.
+
+## Scoring behavior
+
+The plugin registers two scoring hooks:
+
+### HyperNode scoring (topology-aware jobs)
+
+For jobs with `networkTopology` configured, the plugin scores HyperNodes using a two-factor approach:
+
+1. **Bin-packing score** — prefer HyperNodes with higher existing utilization (same principle as the `binpack` plugin, applied at the HyperNode level).
+2. **Task affinity score** — when multiple HyperNodes have equal bin-packing scores, prefer the one where the most tasks of the same job are already placed, to keep the job co-located.
+
+The LCA (Lowest Common Ancestor) tier of a candidate HyperNode and the job's already-allocated HyperNode is used to calculate topology proximity:
+
+```
+score = (maxTier - LCAHyperNode.tier) / (maxTier - minTier)
+```
+
+A score of 1.0 means the candidate is in the same HyperNode as existing pods (optimal). A score of 0.0 means the candidate is at the highest-tier boundary (worst case).
+
+### Node scoring (all pods)
+
+For pods without topology constraints, the plugin scores individual nodes using HyperNode-level bin packing with a **tier fading** factor. Higher-tier HyperNodes contribute less to the score than lower-tier HyperNodes (controlled by `hypernode.binpack.normal-pod.fading`). This reduces HyperNode-level resource fragmentation across the cluster.
+
+## Enabling the plugin
+
+<Steps>
+  <Step title="Open the scheduler ConfigMap">
+    ```bash
+    kubectl edit cm -n volcano-system volcano-scheduler-configmap
+    ```
+  </Step>
+  <Step title="Add network-topology-aware to the second tier">
+    ```yaml
+    kind: ConfigMap
+    apiVersion: v1
+    metadata:
+      name: volcano-scheduler-configmap
+      namespace: volcano-system
+    data:
+      volcano-scheduler.conf: |
+        actions: "enqueue, allocate, backfill"
+        tiers:
+        - plugins:
+          - name: priority
+          - name: gang
+          - name: conformance
+        - plugins:
+          - name: drf
+          - name: predicates
+          - name: proportion
+          - name: nodeorder
+          - name: binpack
+          - name: network-topology-aware
+            arguments:
+              weight: 10
+              hypernode.binpack.cpu: 5
+              hypernode.binpack.memory: 1
+              hypernode.binpack.resources: nvidia.com/gpu
+              hypernode.binpack.resources.nvidia.com/gpu: 2
+              hypernode.binpack.normal-pod.enable: true
+              hypernode.binpack.normal-pod.fading: 0.8
+    ```
+  </Step>
+  <Step title="Create HyperNode resources">
+    Create HyperNode CRs that map your physical topology (see examples above), or configure HyperNode auto-discovery.
+  </Step>
+</Steps>
+
+## Plugin arguments
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `weight` | int | `1` | Overall score multiplier for this plugin. |
+| `hypernode.binpack.cpu` | int | `1` | Weight for CPU in HyperNode bin-packing scoring. |
+| `hypernode.binpack.memory` | int | `1` | Weight for memory in HyperNode bin-packing scoring. |
+| `hypernode.binpack.resources` | string | — | Comma-separated list of extended resources to include. |
+| `hypernode.binpack.resources.<name>` | int | `1` | Per-resource weight for a named extended resource. |
+| `hypernode.binpack.normal-pod.enable` | bool | `true` | Apply HyperNode-level bin packing to pods without topology constraints. |
+| `hypernode.binpack.normal-pod.fading` | float | `0.8` | Fading factor for higher-tier HyperNode contribution. Tier `i` has weight `fading^(i-1)`. Set to `0` to only consider tier-1 HyperNodes. |
+
+## Complete example: distributed training job
+
+### Step 1: define the HyperNode topology
+
+```yaml
+# Leaf switches (tier 1)
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: s0
+spec:
+  tier: 1
+  members:
+    - type: Node
+      selector:
+        exactMatch:
+          name: node0
+    - type: Node
+      selector:
+        exactMatch:
+          name: node1
+---
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: s1
+spec:
+  tier: 1
+  members:
+    - type: Node
+      selector:
+        exactMatch:
+          name: node2
+    - type: Node
+      selector:
+        exactMatch:
+          name: node3
+---
+# Spine switch (tier 2)
+apiVersion: topology.volcano.sh/v1alpha1
+kind: HyperNode
+metadata:
+  name: s4
+spec:
+  tier: 2
+  members:
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: s0
+    - type: HyperNode
+      selector:
+        exactMatch:
+          name: s1
+```
+
+### Step 2: submit a topology-constrained job
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: training-job
+  namespace: default
+spec:
+  schedulerName: volcano
+  minAvailable: 4
+  networkTopology:
+    mode: hard
+    highestTierAllowed: 1
+  tasks:
+    - name: worker
+      replicas: 4
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: my-training-image:latest
+              resources:
+                requests:
+                  cpu: "4"
+                  nvidia.com/gpu: "1"
+```
+
+With `highestTierAllowed: 1`, the scheduler will only place this job on nodes that share a tier-1 HyperNode (i.e., nodes connected by the same leaf switch). If neither `s0` nor `s1` individually has 4 nodes with sufficient resources, the job remains pending.
+
+### Step 3: use partition policy for large jobs
+
+For jobs too large to fit in a single tier-1 domain, use `partitionPolicy` to split the job into sub-groups, each with its own topology constraint:
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: large-training-job
+  namespace: default
+spec:
+  schedulerName: volcano
+  minAvailable: 8
+  networkTopology:
+    mode: hard
+    highestTierAllowed: 2
+  tasks:
+    - name: worker
+      replicas: 8
+      partitionPolicy:
+        totalPartitions: 2
+        partitionSize: 4
+        networkTopology:
+          mode: hard
+          highestTierAllowed: 1
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: my-training-image:latest
+              resources:
+                requests:
+                  cpu: "4"
+```
+
+This places the entire job within a tier-2 HyperNode (same rack), while each of the two partitions (4 pods each) must fit within a tier-1 HyperNode (same leaf switch). Communication within a partition is switch-local; communication between partitions crosses one additional switch hop.
+
+## Supported topologies
+
+<CardGroup cols={2}>
+  <Card title="Single switch (tier 1 only)" icon="network-wired">
+    All nodes share a single leaf switch. Set `highestTierAllowed: 1` for full switch-local placement.
+  </Card>
+  <Card title="Two-tier (leaf + spine)" icon="diagram-project">
+    Leaf switches grouped under a spine. Use `highestTierAllowed: 1` for leaf-local, `highestTierAllowed: 2` for rack-local placement.
+  </Card>
+  <Card title="Three-tier hierarchy" icon="sitemap">
+    Leaf → rack → data-center row. Higher tier values relax the constraint to allow broader placement when tighter domains lack capacity.
+  </Card>
+  <Card title="No topology (soft mode)" icon="shuffle">
+    Set `mode: soft` to express a preference for co-location without a hard requirement. Jobs will be placed in the best available domain but will not remain pending if no optimal domain exists.
+  </Card>
+</CardGroup>

@@ -1,0 +1,203 @@
+---
+title: "Architecture"
+description: "How Volcano's scheduler, controllers, and admission webhook work together to schedule batch workloads on Kubernetes."
+keywords: ["volcano", "architecture", "scheduler", "controllers", "admission", "PodGroup", "queue", "gang scheduling", "actions", "plugins"]
+---
+
+## Overview
+
+Volcano extends Kubernetes with three components that work in concert. Together they convert a high-level `Job` submission into scheduled, running pods on cluster nodes.
+
+<CardGroup cols={2}>
+  <Card title="volcano-scheduler" icon="calendar">
+    Watches for pending `PodGroup` objects and assigns them to nodes. Executes a configurable pipeline of **Actions**, each of which queries **Plugins** for scoring and feasibility decisions.
+  </Card>
+  <Card title="volcano-controllers" icon="sliders">
+    A suite of Kubernetes controllers that reconcile Volcano CRDs. The **Job controller** translates `batch/v1alpha1.Job` into pods and a `PodGroup`. The **Queue controller** maintains queue status. The **PodGroup controller** tracks group readiness. The **JobFlow controller** manages multi-job DAG workflows.
+  </Card>
+  <Card title="volcano-admission" icon="shield-check">
+    A Kubernetes admission webhook (`MutatingWebhookConfiguration` + `ValidatingWebhookConfiguration`) that intercepts creates and updates for all Volcano CRDs. It rejects invalid specs and injects defaults before objects reach etcd.
+  </Card>
+  <Card title="Kubernetes API server" icon="server">
+    All three components communicate exclusively through the Kubernetes API server. No direct component-to-component calls exist — state is shared only through Kubernetes objects.
+  </Card>
+</CardGroup>
+
+## How a job flows through Volcano
+
+The lifecycle from job submission to running pods passes through five stages:
+
+```
+kubectl apply (Job)
+       │
+       ▼
+volcano-admission ──── validates & mutates ────► etcd (Job stored)
+       │
+       ▼
+volcano-controllers (Job controller)
+  - creates PodGroup
+  - creates Pods (Pending, unscheduled)
+       │
+       ▼
+volcano-scheduler
+  - Enqueue  → PodGroup enters scheduling queue
+  - Allocate → bind pods to nodes
+  - (Backfill / Preempt / Reclaim / Shuffle as needed)
+       │
+       ▼
+kubelet starts containers on nodes
+```
+
+<Note>
+  Volcano does not replace the kubelet or kube-proxy. It only replaces the scheduling decision layer. Once pods are bound to nodes, the standard Kubernetes node components take over.
+</Note>
+
+## The volcano-scheduler in depth
+
+The scheduler runs a periodic scheduling cycle. Each cycle opens a **session**, executes all configured **Actions** in order, then closes the session.
+
+```go
+// pkg/scheduler/scheduler.go
+for _, action := range actions {
+    action.Execute(ssn)
+}
+```
+
+### Scheduling actions
+
+Actions are executed sequentially within each scheduling cycle. Each action has a focused responsibility:
+
+| Action | Purpose |
+|---|---|
+| `enqueue` | Moves `PodGroup` objects from `Pending` to `Inqueue` state when their queue has sufficient capacity. Acts as the gateway into the scheduling pipeline. |
+| `allocate` | The primary scheduling action. Iterates over queued jobs and attempts to bind pods to nodes that satisfy resource requests and plugin constraints. |
+| `backfill` | Schedules best-effort pods that do not specify resource requests, filling idle capacity without displacing higher-priority work. |
+| `preempt` | Evicts lower-priority pods to free resources for higher-priority jobs that cannot otherwise be scheduled. |
+| `reclaim` | Returns borrowed resources to the queue that owns them when that queue's demand rises above its guaranteed share. |
+| `shuffle` | Redistributes pods across nodes to improve balance or meet topology constraints without changing the total resource consumption. |
+
+The default action order is `enqueue → allocate → backfill → preempt → reclaim`. This order is configurable in the scheduler's ConfigMap.
+
+### Plugins
+
+Plugins implement the scoring and filtering interfaces called by actions. Multiple plugins can be active simultaneously; their results are combined to produce a final node ranking or feasibility verdict.
+
+Examples of built-in plugins:
+
+- **gang** — enforces `minAvailable`; a job cannot allocate unless enough pods can be placed
+- **priority** — orders jobs and tasks by priority class
+- **drf** — Dominant Resource Fairness for equitable multi-tenant allocation
+- **nodeorder** — scores nodes using least-allocated, most-allocated, or balanced resource policies
+- **predicates** — wraps standard Kubernetes predicates (node affinity, taints, resource fits)
+- **proportion** — allocates queue capacity proportional to configured weights
+
+## Queues and resource management
+
+A `Queue` is the unit of resource governance in Volcano. Jobs are submitted to a queue, and the scheduler allocates cluster resources across queues according to their configuration.
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: team-a
+spec:
+  weight: 2          # relative share of cluster resources
+  reclaimable: true  # allows resources to be reclaimed by other queues
+  capability:        # hard upper bound on resources this queue may use
+    cpu: "32"
+    memory: "128Gi"
+```
+
+### Queue lifecycle states
+
+| State | Meaning |
+|---|---|
+| `Open` | Accepting new jobs. Default state after creation. |
+| `Closed` | Not accepting new jobs. Existing jobs continue running. |
+| `Closing` | Transitioning to `Closed`; waiting for running jobs to finish. |
+| `Unknown` | Queue state cannot be determined. |
+
+## PodGroup and gang scheduling
+
+A `PodGroup` groups related pods so the scheduler can make atomic placement decisions. The Job controller creates a `PodGroup` automatically for every `batch/v1alpha1.Job`.
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: my-first-job
+  namespace: default
+spec:
+  minMember: 3        # minimum pods that must be scheduled together
+  queue: default
+  priorityClassName: high-priority
+```
+
+When the `gang` plugin is active, the scheduler will not allocate any pods from a `PodGroup` unless it can place at least `minMember` pods simultaneously. This prevents the partial-start deadlock that occurs in distributed training when some workers start but others cannot find resources.
+
+### PodGroup lifecycle states
+
+| State | Meaning |
+|---|---|
+| `Pending` | Created, not yet eligible for scheduling. |
+| `Inqueue` | Passed the enqueue action; waiting for the allocate action. |
+| `Running` | At least `minMember` pods are running. |
+| `Unknown` | Status cannot be determined. |
+| `Completed` | All pods have completed successfully. |
+| `Failed` | Job exceeded `maxRetry` or a terminal failure policy was triggered. |
+
+## CRD overview
+
+Volcano installs the following Custom Resource Definitions:
+
+| API group | Kind | Purpose |
+|---|---|---|
+| `batch.volcano.sh/v1alpha1` | `Job` | High-level batch job with tasks, retry policies, and lifecycle hooks |
+| `batch.volcano.sh/v1alpha1` | `CronJob` | Recurring Volcano jobs on a cron schedule |
+| `scheduling.volcano.sh/v1beta1` | `Queue` | Resource pool with weight, capacity, and reclaim settings |
+| `scheduling.volcano.sh/v1beta1` | `PodGroup` | Atomic scheduling unit for gang scheduling |
+| `flow.volcano.sh/v1alpha1` | `JobFlow` | DAG workflow composing multiple Volcano jobs with dependency ordering |
+| `flow.volcano.sh/v1alpha1` | `JobTemplate` | Reusable job template for use in `JobFlow` |
+| `bus.volcano.sh/v1alpha1` | `Command` | Control plane commands issued to jobs (abort, resume, etc.) |
+| `nodeinfo.volcano.sh/v1alpha1` | `NUMATopology` | Per-node NUMA topology for topology-aware scheduling |
+
+## Component interaction diagram
+
+```
+┌─────────────────────────────────────────────────────┐
+│                  Kubernetes API Server               │
+└──────────┬──────────────┬──────────────┬────────────┘
+           │              │              │
+    watches│       watches│       admits│
+           ▼              ▼              ▼
+  ┌─────────────┐ ┌──────────────┐ ┌──────────────────┐
+  │  volcano-   │ │  volcano-    │ │  volcano-        │
+  │  scheduler  │ │  controllers │ │  admission       │
+  │             │ │              │ │  (webhook)       │
+  │  Actions:   │ │  Job ──────► │ │                  │
+  │  enqueue    │ │  PodGroup    │ │  Validates:      │
+  │  allocate   │ │  Queue       │ │  - Job spec      │
+  │  backfill   │ │  JobFlow     │ │  - Queue exists  │
+  │  preempt    │ │  JobTemplate │ │  - Resource lim. │
+  │  reclaim    │ │              │ │                  │
+  │  shuffle    │ │              │ │  Mutates:        │
+  └──────┬──────┘ └──────────────┘ │  - Inject sched  │
+         │                         │  - Set defaults  │
+         │ binds pods to nodes     └──────────────────┘
+         ▼
+  ┌─────────────┐
+  │  kubelet    │
+  │  (per node) │
+  └─────────────┘
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Volcano and submit your first job in minutes.
+  </Card>
+  <Card title="Introduction" icon="book-open" href="/introduction">
+    Overview of Volcano's use cases and ecosystem integrations.
+  </Card>
+</CardGroup>

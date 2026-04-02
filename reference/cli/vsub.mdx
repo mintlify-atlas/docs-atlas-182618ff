@@ -1,0 +1,140 @@
+---
+title: "vsub"
+description: Submit a Volcano job imperatively from flags using the vsub standalone command.
+---
+
+The `vsub` command creates a Volcano `Job` resource on the cluster. You can specify the job definition entirely through command-line flags. It is a standalone binary (not a subcommand of `vcctl`).
+
+<Note>
+`vsub` constructs and submits a `batch.volcano.sh/v1alpha1` Job directly through the Volcano API. It does **not** apply a YAML file — use `kubectl apply -f <file>` for file-based submission. Alternatively, use `vcctl job run` for the same functionality via the `vcctl` CLI.
+</Note>
+
+## Synopsis
+
+```bash
+vsub [flags]
+```
+
+## Flags
+
+<ResponseField name="--name, -n" type="string" required>
+  The name of the job. This field is mandatory; the command returns an error if omitted.
+</ResponseField>
+
+<ResponseField name="--namespace, -N" type="string">
+  The namespace in which to create the job. Overrides the `VOLCANO_DEFAULT_JOB_NAMESPACE` environment variable. Defaults to `default`.
+</ResponseField>
+
+<ResponseField name="--image, -i" type="string">
+  The container image to use for the job task. Overrides the `VOLCANO_DEFAULT_IMAGE` environment variable. Defaults to `busybox`.
+</ResponseField>
+
+<ResponseField name="--replicas, -r" type="integer">
+  Total number of task pods to create. Defaults to `1`.
+</ResponseField>
+
+<ResponseField name="--min, -m" type="integer">
+  Minimum number of task pods that must be available (gang-scheduling threshold). Defaults to `1`.
+</ResponseField>
+
+<ResponseField name="--requests, -R" type="string">
+  Resource requests for each task pod, in `key=value` comma-separated format. Defaults to `cpu=1000m,memory=100Mi`.
+</ResponseField>
+
+<ResponseField name="--limits, -L" type="string">
+  Resource limits for each task pod, in `key=value` comma-separated format. Defaults to `cpu=1000m,memory=100Mi`.
+</ResponseField>
+
+<ResponseField name="--scheduler, -S" type="string">
+  The scheduler to use for this job. Overrides the `VOLCANO_SCHEDULER_NAME` environment variable. Defaults to `volcano`.
+</ResponseField>
+
+<ResponseField name="--command, -c" type="string">
+  The command to run inside each task container. Parsed using shell-style quoting (via `shlex`).
+</ResponseField>
+
+<ResponseField name="--master, -s" type="string">
+  Address of the Kubernetes API server. If omitted, the value from `kubeconfig` is used.
+</ResponseField>
+
+<ResponseField name="--kubeconfig, -k" type="string">
+  Absolute path to the kubeconfig file. If omitted, the in-cluster config or `KUBECONFIG` environment variable is used.
+</ResponseField>
+
+## Environment variables
+
+| Variable | Description | Default |
+|---|---|---|
+| `VOLCANO_SCHEDULER_NAME` | Default scheduler name when `--scheduler` is not set | `volcano` |
+| `VOLCANO_DEFAULT_IMAGE` | Default container image when `--image` is not set | `busybox` |
+| `VOLCANO_DEFAULT_JOB_NAMESPACE` | Default namespace when `--namespace` is not set | `default` |
+
+## Output
+
+On success, `vsub` prints:
+
+```
+run job <job-name> successfully
+```
+
+If `--name` is not provided, the command exits with:
+
+```
+job name cannot be left blank
+```
+
+## Examples
+
+<Steps>
+  <Step title="Submit a minimal job">
+    Create a single-pod job named `my-job` using the default image and scheduler:
+
+    ```bash
+    vsub --name my-job
+    ```
+  </Step>
+
+  <Step title="Submit a multi-replica job with a custom image">
+    Run 4 replicas of an `nvidia/cuda` job, requiring at least 2 to be available before starting:
+
+    ```bash
+    vsub \
+      --name cuda-job \
+      --namespace ml-workloads \
+      --image nvidia/cuda:12.0-base \
+      --replicas 4 \
+      --min 2 \
+      --requests "cpu=2000m,memory=4Gi,nvidia.com/gpu=1" \
+      --limits "cpu=2000m,memory=4Gi,nvidia.com/gpu=1"
+    ```
+  </Step>
+
+  <Step title="Submit a job with a custom command">
+    Run a data-processing script inside the container:
+
+    ```bash
+    vsub \
+      --name preprocess \
+      --image python:3.11-slim \
+      --replicas 2 \
+      --command "python /app/preprocess.py --input /data/raw"
+    ```
+  </Step>
+
+  <Step title="Use a custom kubeconfig and scheduler">
+    Point to a specific cluster config and use a named scheduler:
+
+    ```bash
+    vsub \
+      --name benchmark \
+      --kubeconfig /home/user/.kube/prod-config \
+      --scheduler my-custom-scheduler \
+      --image busybox \
+      --replicas 1
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+To submit jobs from a YAML manifest (recommended for production), use `kubectl apply -f job.yaml`. The `vsub` standalone binary is useful for quick, imperative job creation without writing a manifest. Alternatively, use `vcctl job run` for the same functionality.
+</Tip>

@@ -1,0 +1,213 @@
+---
+title: "Install with Helm"
+description: Deploy Volcano on Kubernetes using the official Helm chart.
+---
+
+Helm is the recommended way to install Volcano in production environments. It supports configuration overrides, upgrades, and rollbacks through standard Helm workflows.
+
+## Prerequisites
+
+- Kubernetes 1.24+
+- [Helm 3](https://helm.sh/docs/intro/install/) installed
+- `kubectl` configured to access your cluster
+
+## Install from the official Helm repository
+
+<Steps>
+  <Step title="Add the Volcano Helm repository">
+    ```bash
+    helm repo add volcano-sh https://volcano-sh.github.io/helm-charts
+    helm repo update
+    ```
+  </Step>
+  <Step title="Install Volcano">
+    ```bash
+    helm install volcano volcano-sh/volcano \
+      --namespace volcano-system \
+      --create-namespace
+    ```
+
+    This deploys the admission controller, controller manager, and scheduler into the `volcano-system` namespace.
+  </Step>
+  <Step title="Verify the installation">
+    ```bash
+    kubectl get all -n volcano-system
+    ```
+
+    Expected output:
+
+    ```
+    NAME                                       READY   STATUS      RESTARTS   AGE
+    pod/volcano-admission-5bd5756f79-dnr4l     1/1     Running     0          96s
+    pod/volcano-controllers-687948d9c8-nw4b4   1/1     Running     0          96s
+    pod/volcano-scheduler-94998fc64-4z8kh      1/1     Running     0          96s
+
+    NAME                                TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+    service/volcano-admission-service   ClusterIP   10.98.152.108   <none>        443/TCP   96s
+
+    NAME                                  READY   UP-TO-DATE   AVAILABLE   AGE
+    deployment.apps/volcano-admission     1/1     1            1           96s
+    deployment.apps/volcano-controllers   1/1     1            1           96s
+    deployment.apps/volcano-scheduler     1/1     1            1           96s
+    ```
+  </Step>
+</Steps>
+
+## Install from source (developers)
+
+If you are working with a local checkout of the Volcano repository, you can install directly from the chart source:
+
+```bash
+helm install volcano installer/helm/chart/volcano \
+  --namespace volcano-system \
+  --create-namespace
+```
+
+List the installed release:
+
+```bash
+helm list -n volcano-system
+```
+
+## Upgrade
+
+```bash
+helm upgrade volcano volcano-sh/volcano -n volcano-system
+```
+
+To upgrade with custom values:
+
+```bash
+helm upgrade volcano volcano-sh/volcano \
+  --namespace volcano-system \
+  --set custom.scheduler_replicas=2
+```
+
+## Uninstall
+
+```bash
+helm uninstall volcano -n volcano-system
+```
+
+<Note>
+  Helm uninstall removes all Volcano workloads but does not delete the `volcano-system` namespace or any CRDs. Delete CRDs manually if you want a full cleanup.
+</Note>
+
+---
+
+## Configuration reference
+
+Specify values using `--set key=value` or by supplying a custom `values.yaml` with `-f values.yaml`.
+
+```bash
+helm install volcano volcano-sh/volcano \
+  --namespace volcano-system \
+  --create-namespace \
+  -f my-values.yaml
+```
+
+### Image settings
+
+| Parameter | Description | Default |
+|---|---|---|
+| `basic.image_tag_version` | Image version tag | `latest` |
+| `basic.image_registry` | Container registry | `docker.io` |
+| `basic.controller_image_name` | Controller image | `volcanosh/vc-controller-manager` |
+| `basic.scheduler_image_name` | Scheduler image | `volcanosh/vc-scheduler` |
+| `basic.admission_image_name` | Admission webhook image | `volcanosh/vc-webhook-manager` |
+| `basic.image_pull_policy` | Image pull policy | `Always` |
+| `basic.image_pull_secret` | Image pull secret name | `""` |
+
+### Component toggles and replicas
+
+| Parameter | Description | Default |
+|---|---|---|
+| `custom.admission_enable` | Enable the admission controller | `true` |
+| `custom.admission_replicas` | Number of admission pods | `1` |
+| `custom.controller_enable` | Enable the controller manager | `true` |
+| `custom.controller_replicas` | Number of controller pods | `1` |
+| `custom.scheduler_enable` | Enable the scheduler | `true` |
+| `custom.scheduler_replicas` | Number of scheduler pods | `1` |
+| `custom.leader_elect_enable` | Enable leader election | `false` |
+
+### Metrics
+
+| Parameter | Description | Default |
+|---|---|---|
+| `custom.metrics_enable` | Enable Prometheus metrics | `false` |
+| `custom.controller_metrics_enable` | Enable controller metrics endpoint | `true` |
+| `custom.scheduler_metrics_enable` | Enable scheduler metrics endpoint | `true` |
+
+<Tip>
+  Enable `custom.leader_elect_enable` and set replica counts greater than 1 when running Volcano in a high-availability configuration.
+</Tip>
+
+### Scheduler configuration override
+
+Override the scheduler configuration inline:
+
+```yaml
+custom:
+  scheduler_config_override: |
+    actions: "enqueue, allocate, backfill"
+    tiers:
+    - plugins:
+      - name: priority
+      - name: gang
+        enablePreemptable: false
+      - name: conformance
+    - plugins:
+      - name: overcommit
+      - name: drf
+      - name: predicates
+      - name: proportion
+      - name: nodeorder
+      - name: binpack
+```
+
+### Resource requests and limits
+
+Set resource requests and limits for each component:
+
+```yaml
+custom:
+  scheduler_resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: 2000m
+      memory: 2Gi
+  controller_resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+  admission_resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+```
+
+### Affinity and tolerations
+
+Apply affinity rules or tolerations to individual components or all components at once using `default_affinity` / `default_tolerations`:
+
+```yaml
+custom:
+  default_tolerations:
+    - key: "node-role.kubernetes.io/control-plane"
+      operator: "Exists"
+      effect: "NoSchedule"
+```
+
+### Service IP family
+
+For dual-stack clusters:
+
+```yaml
+service:
+  ipFamilyPolicy: PreferDualStack
+  ipFamilies:
+    - IPv4
+    - IPv6
+```

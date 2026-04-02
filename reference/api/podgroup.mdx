@@ -1,0 +1,236 @@
+---
+title: "PodGroup API reference"
+description: Full API reference for the scheduling.volcano.sh/v1beta1 PodGroup resource.
+---
+
+A `PodGroup` is the scheduling unit that Volcano uses for gang-scheduling. It declares that a set of pods must be scheduled atomically — either all minimum members are placed, or none are. Volcano automatically creates a `PodGroup` for every `Job`. You can also create `PodGroup` resources manually to enable gang-scheduling for native Kubernetes workloads (Deployments, StatefulSets, etc.).
+
+## Resource metadata
+
+| Field | Value |
+|---|---|
+| API group | `scheduling.volcano.sh` |
+| Version | `v1beta1` |
+| Kind | `PodGroup` |
+| Short names | `pg`, `podgroup-v1beta1` |
+| Namespaced | Yes |
+
+## PodGroupSpec
+
+<ParamField path="minMember" type="integer">
+  The minimum number of pods that must be schedulable simultaneously for the group to be admitted. If the cluster cannot satisfy this requirement, no pods in the group are scheduled. Must be ≥ 0.
+</ParamField>
+
+<ParamField path="minResources" type="ResourceList">
+  The minimum total resources required across all pods in the group. If the cluster cannot provide this aggregate amount, the group remains in `Pending`. Uses standard Kubernetes resource quantity format.
+
+  Example:
+  ```yaml
+  minResources:
+    cpu: "16"
+    memory: "32Gi"
+    nvidia.com/gpu: "4"
+  ```
+</ParamField>
+
+<ParamField path="queue" type="string">
+  The queue this PodGroup is submitted to. The queue must exist; if it does not, the PodGroup will not be scheduled. Must match `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`. Maximum 253 characters. Defaults to `"default"`.
+</ParamField>
+
+<ParamField path="priorityClassName" type="string">
+  Name of a `PriorityClass` object that controls the scheduling priority of this PodGroup relative to others in the same queue. The special values `system-node-critical` and `system-cluster-critical` indicate the highest priorities. Maximum 253 characters.
+</ParamField>
+
+<ParamField path="minTaskMember" type="map[string]integer">
+  Per-task minimum pod counts. Keys are task names; values are the minimum number of pods from that task that must be schedulable. This allows fine-grained gang-scheduling across heterogeneous task types.
+
+  <Note>
+  `minTaskMember` and `subGroupPolicy` cover overlapping functionality. The `subGroupPolicy` field provides richer topology and gang-scheduling management. Avoid using both simultaneously; `subGroupPolicy` is the recommended long-term approach.
+  </Note>
+
+  Example:
+  ```yaml
+  minTaskMember:
+    master: 1
+    worker: 3
+  ```
+</ParamField>
+
+<ParamField path="networkTopology" type="NetworkTopologySpec">
+  Network topology constraints for scheduling all pods in the group within the same topology domain. Requires the hyperNode feature.
+
+  <Expandable title="NetworkTopologySpec fields">
+    <ParamField path="networkTopology.mode" type="string">
+      Constraint mode. `hard` — pods must not cross the specified tier boundary. `soft` — pods prefer to stay within the tier but may cross it. Defaults to `hard`.
+    </ParamField>
+
+    <ParamField path="networkTopology.highestTierAllowed" type="integer">
+      Highest tier index the group is allowed to cross. Must be ≥ 0. Mutually exclusive with `highestTierName`.
+    </ParamField>
+
+    <ParamField path="networkTopology.highestTierName" type="string">
+      Highest tier name the group is allowed to cross. Mutually exclusive with `highestTierAllowed`.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField path="subGroupPolicy" type="SubGroupPolicySpec[]">
+  Secondary grouping policy that divides pods within a PodGroup into subgroups, each subject to its own gang-scheduling and topology constraints. This is the recommended successor to `minTaskMember`.
+
+  <Expandable title="SubGroupPolicySpec fields">
+    <ParamField path="subGroupPolicy[].name" type="string">
+      Name of this subgroup policy. Maximum 253 characters.
+    </ParamField>
+
+    <ParamField path="subGroupPolicy[].subGroupSize" type="integer">
+      Number of pods per subgroup. Scheduling is triggered only when a complete subgroup of this size can satisfy the network topology constraint. Defaults to `1`. Must be ≥ 1.
+    </ParamField>
+
+    <ParamField path="subGroupPolicy[].minSubGroups" type="integer">
+      Minimum number of subgroups that must have their resource requirements met before scheduling is initiated (subgroup-level gang scheduling). Defaults to `0`. Must be ≥ 0.
+    </ParamField>
+
+    <ParamField path="subGroupPolicy[].networkTopology" type="NetworkTopologySpec">
+      Network topology constraints applied at the subgroup level.
+    </ParamField>
+
+    <ParamField path="subGroupPolicy[].labelSelector" type="LabelSelector">
+      Label selector identifying which pods belong to this subgroup policy.
+    </ParamField>
+
+    <ParamField path="subGroupPolicy[].matchLabelKeys" type="string[]">
+      Label keys used to further refine pod grouping within the `labelSelector` result. Pods with identical values for all listed keys are grouped together and share the same `networkTopology` policy.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+## PodGroupStatus
+
+<ResponseField name="phase" type="string">
+  Current phase of the PodGroup. One of:
+
+  | Phase | Description |
+  |---|---|
+  | `Pending` | Accepted by the system; not enough resources to schedule |
+  | `Inqueue` | Admitted to a queue; the controller may begin creating pods |
+  | `Running` | At least `spec.minMember` pods are running |
+  | `Unknown` | Some pods are running but the remainder cannot be scheduled |
+  | `Completed` | All pods in the group have completed |
+</ResponseField>
+
+<ResponseField name="conditions" type="PodGroupCondition[]">
+  List of conditions describing why the PodGroup is in its current state.
+
+  <Expandable title="PodGroupCondition fields">
+    <ResponseField name="conditions[].type" type="string">
+      Condition type. One of `Unschedulable`, `Scheduled`.
+    </ResponseField>
+
+    <ResponseField name="conditions[].status" type="string">
+      Condition status (`True`, `False`, `Unknown`).
+    </ResponseField>
+
+    <ResponseField name="conditions[].reason" type="string">
+      CamelCase reason for the condition. Common values: `PodFailed`, `PodDeleted`, `NotEnoughResources`, `NotEnoughTasks`, `NotEnoughPodsOfTask`.
+    </ResponseField>
+
+    <ResponseField name="conditions[].message" type="string">
+      Human-readable message describing the condition.
+    </ResponseField>
+
+    <ResponseField name="conditions[].transitionID" type="string">
+      Unique ID for this condition transition.
+    </ResponseField>
+
+    <ResponseField name="conditions[].lastTransitionTime" type="Time">
+      Timestamp of the last phase transition.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="running" type="integer">
+  Number of actively running pods in the group.
+</ResponseField>
+
+<ResponseField name="succeeded" type="integer">
+  Number of pods that have reached phase `Succeeded`.
+</ResponseField>
+
+<ResponseField name="failed" type="integer">
+  Number of pods that have reached phase `Failed`.
+</ResponseField>
+
+## Using PodGroups with native Kubernetes workloads
+
+To enable gang-scheduling for pods that are **not** managed by a Volcano `Job` (e.g., pods from a Deployment or a bare pod), annotate them with the PodGroup name:
+
+```yaml
+metadata:
+  annotations:
+    scheduling.volcano.sh/pod-group-name: my-pod-group
+```
+
+All pods sharing the same annotation value are associated with that PodGroup. The scheduler will not place any of them until `minMember` pods can be scheduled simultaneously.
+
+## Examples
+
+<Tabs>
+  <Tab title="Standalone PodGroup">
+    Create a PodGroup for a set of manually managed pods:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: PodGroup
+    metadata:
+      name: mpi-group
+      namespace: research
+    spec:
+      minMember: 4
+      queue: high-priority
+      priorityClassName: high
+      minResources:
+        cpu: "16"
+        memory: "32Gi"
+        nvidia.com/gpu: "4"
+    ```
+  </Tab>
+  <Tab title="Per-task minimum members">
+    Require at least 1 master and 3 workers before any pods are scheduled:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: PodGroup
+    metadata:
+      name: pytorch-gang
+      namespace: ml
+    spec:
+      minMember: 4
+      queue: default
+      minTaskMember:
+        master: 1
+        worker: 3
+    ```
+  </Tab>
+  <Tab title="Annotating a native pod">
+    Annotate a pod to associate it with an existing PodGroup:
+
+    ```yaml
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: worker-0
+      namespace: research
+      annotations:
+        scheduling.volcano.sh/pod-group-name: mpi-group
+    spec:
+      schedulerName: volcano
+      containers:
+        - name: mpi-worker
+          image: mpioperator/mpi-worker:latest
+    ```
+  </Tab>
+</Tabs>
+
+<Warning>
+When annotating native pods with `scheduling.volcano.sh/pod-group-name`, you must also set `spec.schedulerName: volcano` on each pod. Otherwise the default Kubernetes scheduler will place the pods without consulting Volcano, and gang-scheduling guarantees will not apply.
+</Warning>

@@ -1,0 +1,226 @@
+---
+title: "PodGroup"
+description: "The scheduling.volcano.sh/v1beta1 PodGroup resource and gang scheduling semantics."
+keywords: ["volcano", "podgroup", "gang scheduling", "co-scheduling", "minMember"]
+---
+
+A PodGroup (`scheduling.volcano.sh/v1beta1`) is a collection of pods that the Volcano scheduler treats as an atomic unit. Gang scheduling semantics require that either all `minMember` pods are scheduled simultaneously or none are — preventing the partial allocation that leads to deadlocks in distributed workloads.
+
+**Short names:** `pg`, `podgroup-v1beta1`
+
+## How PodGroups are created
+
+<Tabs>
+  <Tab title="Auto-created (from a Volcano Job)">
+    When you submit a Volcano Job, the job controller automatically creates a PodGroup with the same name in the same namespace. You do not need to create it manually.
+
+    ```yaml
+    # This Job...
+    apiVersion: batch.volcano.sh/v1alpha1
+    kind: Job
+    metadata:
+      name: my-training-job
+      namespace: ml
+    spec:
+      minAvailable: 4
+      queue: ml-training
+      tasks: [...]
+    ```
+
+    ```yaml
+    # ...automatically creates this PodGroup:
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: PodGroup
+    metadata:
+      name: my-training-job
+      namespace: ml
+    spec:
+      minMember: 4
+      queue: ml-training
+    ```
+  </Tab>
+  <Tab title="Manually created (for native pods)">
+    You can create a PodGroup manually and annotate native Kubernetes pods to join it. This lets you apply gang scheduling to workloads not managed by the Volcano job controller.
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: PodGroup
+    metadata:
+      name: my-podgroup
+      namespace: default
+    spec:
+      minMember: 3
+      minResources:
+        cpu: "6"
+        memory: 12Gi
+      queue: default
+      priorityClassName: high-priority
+    ```
+
+    Annotate each pod to join the group:
+
+    ```yaml
+    apiVersion: v1
+    kind: Pod
+    metadata:
+      name: my-pod-0
+      annotations:
+        scheduling.volcano.sh/group-name: my-podgroup
+    spec:
+      schedulerName: volcano
+      containers: [...]
+    ```
+  </Tab>
+</Tabs>
+
+## Spec fields
+
+<ParamField body="minMember" type="integer" required>
+  The minimum number of pods that must be scheduled simultaneously for any pod in the group to start. If the cluster cannot place `minMember` pods at once, no pods are bound to nodes.
+
+  This is the core gang scheduling parameter. Setting `minMember` equal to the total replica count enforces strict all-or-nothing scheduling.
+</ParamField>
+
+<ParamField body="minResources" type="ResourceList">
+  The minimum total resources required across all pods before the scheduler begins placing any pod. If the cluster does not have at least these resources available, the PodGroup remains `Pending`.
+
+  ```yaml
+  minResources:
+    cpu: "16"
+    memory: 32Gi
+    nvidia.com/gpu: "4"
+  ```
+</ParamField>
+
+<ParamField body="queue" type="string" default="default">
+  The name of the Queue this PodGroup belongs to. If the queue does not exist, the PodGroup will not be scheduled.
+</ParamField>
+
+<ParamField body="priorityClassName" type="string">
+  A Kubernetes `PriorityClass` name. Higher priority PodGroups are scheduled before lower priority ones within the same queue.
+</ParamField>
+
+<ParamField body="minTaskMember" type="map[string]integer">
+  The minimum number of pods per named task that must be scheduled simultaneously. Provides finer-grained gang scheduling control than `minMember` when a job has tasks with different roles.
+
+  ```yaml
+  minTaskMember:
+    ps: 1
+    worker: 3
+  ```
+
+  <Note>
+    `SubGroupPolicy` supersedes `minTaskMember` and is the recommended approach for managing per-task gang scheduling. The two fields should not be used simultaneously.
+  </Note>
+</ParamField>
+
+## PodGroup phases
+
+| Phase | Description |
+|-------|-------------|
+| `Pending` | The PodGroup has been accepted but the scheduler cannot allocate enough resources for `minMember` pods |
+| `Inqueue` | Resources are available; the job controller can begin creating pods. Transitional state between `Pending` and `Running` |
+| `Running` | At least `minMember` pods are in the running phase |
+| `Unknown` | Some `minMember` pods are running but others cannot be scheduled (e.g., resources were lost); the scheduler waits for the controller to recover |
+| `Completed` | All pods in the group have completed |
+
+The `enqueue` scheduler action is responsible for transitioning PodGroups from `Pending` to `Inqueue` when cluster resources are available.
+
+## Gang scheduling semantics
+
+Gang scheduling prevents the partial-allocation deadlock that occurs in distributed workloads when some pods start running but others cannot be scheduled because resources are held by the partially-started group.
+
+**Example:** A distributed training job requires 1 parameter server and 7 workers. With `minMember: 8`:
+
+- The scheduler finds 8 nodes with sufficient resources **atomically**, then schedules all 8 pods.
+- If only 6 nodes are available, no pods are scheduled. The cluster does not waste resources on 6 idle pods waiting for 2 more.
+
+<Info>
+Gang scheduling is implemented by the `gang` plugin in the Volcano scheduler. The plugin hooks into the `JobValid` and `JobReady` session functions to block job execution until `minMember` pods can be placed.
+</Info>
+
+## Status fields
+
+```yaml
+status:
+  phase: Running
+  running: 8
+  succeeded: 0
+  failed: 0
+  conditions:
+    - type: Scheduled
+      status: "True"
+      reason: "pod group is ready"
+```
+
+| Field | Description |
+|-------|-------------|
+| `phase` | Current phase of the PodGroup |
+| `running` | Number of pods currently in the Running phase |
+| `succeeded` | Number of pods that reached the Succeeded phase |
+| `failed` | Number of pods that reached the Failed phase |
+| `conditions` | Scheduling conditions with `Scheduled` or `Unschedulable` type |
+
+## Examples
+
+<CodeGroup>
+
+```yaml Auto-created PodGroup (from Job)
+# This is what Volcano creates automatically — you don't submit this directly.
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: tensorflow-dist-mnist
+  namespace: default
+  ownerReferences:
+    - apiVersion: batch.volcano.sh/v1alpha1
+      kind: Job
+      name: tensorflow-dist-mnist
+spec:
+  minMember: 3
+  queue: default
+  priorityClassName: ""
+status:
+  phase: Running
+  running: 3
+  succeeded: 0
+  failed: 0
+```
+
+```yaml Manually created PodGroup
+# Create a PodGroup for native Kubernetes pods.
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: PodGroup
+metadata:
+  name: my-mpi-group
+  namespace: hpc
+spec:
+  minMember: 4
+  minResources:
+    cpu: "8"
+    memory: 16Gi
+  queue: hpc-queue
+  priorityClassName: high-priority
+```
+
+```yaml Native pod annotation
+# Annotate a native pod to join the PodGroup above.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: mpi-worker-0
+  namespace: hpc
+  annotations:
+    scheduling.volcano.sh/group-name: my-mpi-group
+spec:
+  schedulerName: volcano
+  containers:
+    - name: mpi-worker
+      image: mpi-image:latest
+      resources:
+        requests:
+          cpu: "2"
+          memory: 4Gi
+```
+
+</CodeGroup>

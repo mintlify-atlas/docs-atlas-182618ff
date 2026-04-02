@@ -1,0 +1,94 @@
+---
+title: "Introduction to Volcano"
+description: "Volcano is a Kubernetes-native batch scheduling system built for AI/ML, HPC, and Big Data workloads. Learn what it is, why it exists, and how it works."
+keywords: ["volcano", "kubernetes", "batch scheduling", "gang scheduling", "CNCF", "AI", "ML", "HPC"]
+---
+
+## What is Volcano?
+
+Volcano is a Kubernetes-native batch scheduling system that extends and enhances the standard `kube-scheduler`. It is a [CNCF incubating project](https://cncf.io/) built on top of [kube-batch](https://github.com/kubernetes-sigs/kube-batch), incorporating over fifteen years of collective experience operating high-performance workloads at scale.
+
+The standard Kubernetes scheduler works well for long-running services, but falls short when running batch workloads that require:
+
+- **Gang scheduling** — all pods of a job must start together or not at all
+- **Fair queue management** — multiple teams sharing a cluster need resource fairness and priority
+- **Workload-aware scheduling** — AI training, HPC simulations, and Big Data pipelines each have unique scheduling requirements
+
+Volcano fills these gaps with a rich set of scheduling actions, queue primitives, and CRDs purpose-built for batch workloads.
+
+## Problems Volcano solves
+
+| Problem | Volcano solution |
+|---|---|
+| Pods of a distributed job start partially and deadlock | Gang scheduling via `PodGroup` with `minAvailable` |
+| No fair resource allocation between teams | Hierarchical queues with weight-based and capacity-based policies |
+| No job-level lifecycle management | `batch/v1alpha1.Job` CRD with retry, policies, and task dependencies |
+| Preemption and reclamation cause thrashing | Dedicated `preempt` and `reclaim` scheduling actions |
+| Default scheduler ignores GPU topology | Topology-aware scheduling plugins |
+
+## Key use cases
+
+<CardGroup cols={2}>
+  <Card title="AI/ML training" icon="brain">
+    Distributed training jobs with PyTorch, TensorFlow, MindSpore, MXNet, and PaddlePaddle require all worker pods to launch simultaneously. Volcano's gang scheduling ensures jobs start atomically or wait in queue.
+  </Card>
+  <Card title="High-performance computing" icon="microchip">
+    MPI and Horovod workloads need tight latency budgets and topology-aware placement. Volcano schedules pods onto nodes that minimize communication overhead.
+  </Card>
+  <Card title="Big Data" icon="database">
+    Spark and Flink on Kubernetes benefit from Volcano's queue management, allowing multiple pipelines to share cluster resources fairly while respecting SLAs.
+  </Card>
+  <Card title="Genomics and bioinformatics" icon="dna">
+    Genomics workflows (via Cromwell and KubeGene) submit large numbers of short-lived jobs. Volcano's backfill and queue management keep utilization high.
+  </Card>
+</CardGroup>
+
+## The three main components
+
+Volcano runs as three separate processes in the `volcano-system` namespace.
+
+<CardGroup cols={2}>
+  <Card title="volcano-scheduler" icon="calendar">
+    Watches for unscheduled `PodGroup` objects and binds them to nodes. Executes a configurable chain of **Actions** (enqueue, allocate, backfill, preempt, reclaim, shuffle), each augmented by **Plugins** that implement scoring and filtering logic.
+  </Card>
+  <Card title="volcano-controllers" icon="sliders">
+    A set of Kubernetes controllers that manage the lifecycle of Volcano custom resources: the Job controller, Queue controller, PodGroup controller, JobFlow controller, and others. Translates high-level `Job` specs into `PodGroup` objects and individual pods.
+  </Card>
+  <Card title="volcano-admission" icon="shield-check">
+    A Kubernetes admission webhook that validates and mutates Volcano resources on creation and update. Enforces policies such as queue existence, resource limits, and job spec correctness before objects are persisted.
+  </Card>
+</CardGroup>
+
+<Note>
+All three components are deployed as `Deployment` objects and run in the `volcano-system` namespace. They communicate exclusively through the Kubernetes API server.
+</Note>
+
+## Ecosystem integrations
+
+Volcano integrates with a broad set of frameworks and operators:
+
+- **Spark** — [Spark Operator](https://www.kubeflow.org/docs/components/spark-operator/user-guide/volcano-integration/) and [native Spark on Kubernetes](https://spark.apache.org/docs/3.5.0/running-on-kubernetes.html#using-volcano-as-customized-scheduler-for-spark-on-kubernetes)
+- **Flink** — [Flink on Kubernetes Operator](https://github.com/GoogleCloudPlatform/flink-on-k8s-operator/blob/master/docs/volcano_integration.md)
+- **Ray** — [KubeRay](https://docs.ray.io/en/master/cluster/kubernetes/k8s-ecosystem/volcano.html)
+- **PyTorch** — [PyTorch plugin](https://github.com/volcano-sh/volcano/blob/master/docs/user-guide/how_to_use_pytorch_plugin.md)
+- **TensorFlow** — [TensorFlow integration](https://github.com/volcano-sh/volcano/tree/master/example/integrations/tensorflow)
+- **Kubeflow** — [training-operator](https://www.kubeflow.org/docs/components/training/user-guides/job-scheduling/) and [arena](https://github.com/kubeflow/arena/blob/master/docs/training/volcanojob/volcanojob.md)
+- **MPI** — [MPI integration](https://github.com/volcano-sh/volcano/tree/master/example/integrations/mpi)
+- **Horovod** — [Horovod sample](https://github.com/volcano-sh/volcano/blob/master/example/kubecon-2019-china/horovod-sample/lm-horovod-tf-mnist-v0.5.yaml)
+- **PaddlePaddle** — [PaddlePaddle integration](https://github.com/volcano-sh/volcano/tree/master/example/integrations/paddlepaddle)
+- **MindSpore** — [MindSpore example](https://github.com/volcano-sh/volcano/tree/master/example/MindSpore-example)
+- **MXNet** — [MXNet integration](https://github.com/volcano-sh/volcano/tree/master/example/integrations/mxnet/train)
+- **Argo** — [Argo integration](https://github.com/volcano-sh/volcano/tree/master/example/integrations/argo)
+- **Cromwell** — [Cromwell backend](https://github.com/broadinstitute/cromwell/blob/develop/docs/backends/Volcano.md)
+- **KubeGene** — [KubeGene](https://github.com/volcano-sh/kubegene)
+
+## Where to go next
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Volcano and submit your first job in minutes.
+  </Card>
+  <Card title="Architecture" icon="diagram-project" href="/architecture">
+    Understand how the scheduler, controllers, and admission webhook work together.
+  </Card>
+</CardGroup>

@@ -1,0 +1,116 @@
+---
+title: "Binpack Plugin"
+description: Pack pods onto fewer nodes to maximize node utilization and reduce fragmentation.
+keywords: ["binpack", "bin packing", "node utilization", "fragmentation", "GPU"]
+---
+
+The `binpack` plugin scores nodes during the allocate action using a best-fit strategy: nodes with higher existing utilization receive higher scores. This causes the scheduler to fill up nodes before spreading work to underutilized ones, reducing resource fragmentation.
+
+## What bin packing means
+
+Standard Kubernetes scheduling tends to **spread** pods across nodes to improve fault tolerance and balance utilization. Bin packing does the opposite: it **consolidates** pods onto fewer, more fully utilized nodes.
+
+This is especially valuable in GPU clusters where a partially-used GPU node cannot be reclaimed or powered down. Bin packing fills nodes to capacity before using new ones, leaving idle nodes free for larger jobs or power management.
+
+## Scoring formula
+
+For each resource type requested by a pod, the plugin computes:
+
+```
+resourceScore = (nodeUsed + podRequest) / nodeAllocatable * resourceWeight
+```
+
+The scores across all requested resources are summed and normalized:
+
+```
+totalScore = (Σ resourceScore) / (Σ resourceWeight)
+totalScore *= MaxNodeScore * binpack.weight
+```
+
+A node that is already heavily utilized (high `nodeUsed`) receives a higher score, so the scheduler prefers it.
+
+If placing the pod on a node would exceed that node's allocatable capacity for any resource, the node scores zero and is effectively excluded.
+
+The full scoring logic is in `binpack.go:BinPackingScore` and `ResourceBinPackingScore`.
+
+## Configuration arguments
+
+The binpack plugin accepts per-resource weights as scheduler arguments. All weights default to `1`.
+
+| Argument | Type | Default | Description |
+|----------|------|---------|-------------|
+| `binpack.weight` | int | `1` | Overall multiplier for the plugin's score contribution. Set to `0` to disable scoring without removing the plugin. |
+| `binpack.cpu` | int | `1` | Weight applied to CPU utilization in the score. |
+| `binpack.memory` | int | `1` | Weight applied to memory utilization in the score. |
+| `binpack.resources` | string | — | Comma-separated list of additional resource types to include (e.g., `nvidia.com/gpu, example.com/foo`). |
+| `binpack.resources.<name>` | int | `1` | Weight for a specific extended resource listed in `binpack.resources`. |
+
+<Note>
+CPU and memory are always included in the score calculation regardless of `binpack.resources`. The `binpack.resources` argument adds extended resources on top of CPU and memory.
+</Note>
+
+## Scheduler ConfigMap example
+
+```yaml
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: volcano-scheduler-configmap
+  namespace: volcano-system
+data:
+  volcano-scheduler.conf: |
+    actions: "enqueue, allocate, backfill, preempt"
+    tiers:
+    - plugins:
+      - name: priority
+      - name: gang
+      - name: conformance
+    - plugins:
+      - name: drf
+      - name: predicates
+      - name: proportion
+      - name: nodeorder
+      - name: binpack
+        arguments:
+          binpack.weight: 10
+          binpack.cpu: 5
+          binpack.memory: 1
+          binpack.resources: nvidia.com/gpu
+          binpack.resources.nvidia.com/gpu: 2
+```
+
+In this configuration:
+- GPU utilization has twice the weight of CPU, so nodes with more GPUs already in use are strongly preferred.
+- CPU utilization has five times the weight of memory, deprioritizing memory-fragmented nodes less aggressively.
+- The overall `binpack.weight: 10` scales the plugin's contribution relative to other scoring plugins (such as `nodeorder`).
+
+## Combining binpack with nodeorder
+
+The `binpack` and `nodeorder` plugins both score nodes, and their scores are summed. `nodeorder` includes plugins like `LeastAllocated` (which spreads pods) and `MostAllocated` (which packs pods). Enabling both `binpack` and `nodeorder.MostAllocated` reinforces packing behavior; enabling `nodeorder.LeastAllocated` alongside binpack counteracts it.
+
+Review your `nodeorder` arguments when tuning `binpack.weight` to ensure the combined scoring produces the desired placement behavior.
+
+## When to use bin packing
+
+<CardGroup cols={2}>
+  <Card title="GPU clusters" icon="microchip">
+    GPU nodes are expensive. Filling them before opening new ones minimizes idle GPU capacity and reduces cost.
+  </Card>
+  <Card title="Auto-scaling environments" icon="arrows-up-down">
+    Bin packing concentrates usage onto fewer nodes, allowing empty nodes to be removed by a cluster autoscaler.
+  </Card>
+  <Card title="Large batch jobs" icon="layer-group">
+    Keeping nodes dense leaves contiguous blocks of free resources available for large gang-scheduled jobs that need many pods on nearby nodes.
+  </Card>
+  <Card title="Mixed-size workloads" icon="sliders">
+    Small pods fill gaps on partially used nodes, avoiding the creation of many nodes with small unusable resource fragments.
+  </Card>
+</CardGroup>
+
+## Impact on scheduling latency
+
+Bin packing does not add significant per-pod scheduling overhead; the scoring function is O(number of requested resource types) per node. For clusters with many nodes and many extended resource types, the `binpack.resources` list should be kept to resources actually present in the cluster — the plugin logs a warning at verbosity level 4 for configured resources not found on any node.
+
+<Tip>
+If scheduling latency is a concern, set `binpack.weight: 0` to skip binpack scoring without removing the plugin from the configuration. This is useful for temporarily disabling the policy during diagnosis.
+</Tip>

@@ -1,0 +1,286 @@
+---
+title: "Scheduler configuration"
+description: "Configure the Volcano scheduler's action chain, plugins, and queue policies."
+keywords: ["volcano", "scheduler", "configuration", "configmap", "plugins", "actions", "tiers"]
+---
+
+The Volcano scheduler is configured through a single Kubernetes ConfigMap. All scheduling behavior — which actions run, in what order, and which plugins implement the underlying algorithms — is controlled from this one location.
+
+## The scheduler ConfigMap
+
+The scheduler reads its configuration from a ConfigMap named `volcano-scheduler-configmap` in the `volcano-system` namespace.
+
+```bash
+kubectl get configmap volcano-scheduler-configmap -n volcano-system -o yaml
+```
+
+The data key is `volcano-scheduler.conf` and contains a YAML document with three top-level fields:
+
+| Field            | Type   | Description                                                    |
+| ---------------- | ------ | -------------------------------------------------------------- |
+| `actions`        | string | Comma-separated list of actions to run each scheduling cycle   |
+| `tiers`          | list   | Groups of plugins, evaluated in order                          |
+| `configurations` | list   | Per-action arguments (optional)                                |
+
+## Complete example
+
+```yaml
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: volcano-scheduler-configmap
+  namespace: volcano-system
+data:
+  volcano-scheduler.conf: |
+    actions: "enqueue, allocate, backfill, preempt, reclaim"
+    tiers:
+    - plugins:
+      - name: priority
+      - name: gang
+      - name: conformance
+    - plugins:
+      - name: overcommit
+      - name: drf
+      - name: predicates
+      - name: proportion
+      - name: nodeorder
+      - name: binpack
+```
+
+## Actions
+
+Actions define the scheduling pipeline. They run in the order listed during every scheduling cycle (default period: 1 second).
+
+```
+Start → OpenSession → enqueue → allocate → backfill → CloseSession → End
+```
+
+<Note>
+`enqueue` and `allocate` are required for normal operation. All other actions are optional and should be added based on your workload needs.
+</Note>
+
+| Name       | Required | Description                                                                                                             |
+| ---------- | -------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `enqueue`  | Yes      | Checks whether idle cluster resources satisfy a job's minimum demand. Moves qualifying PodGroups from `Pending` to `Inqueue`. The `overcommit-factor` argument (default `1.2`) controls how aggressively idle capacity is estimated. |
+| `allocate` | Yes      | Assigns resources to jobs whose PodGroup is `Inqueue`.                                                                  |
+| `backfill` | No       | Fills gaps by scheduling `BestEffort` pods that have no explicit resource requests.                                     |
+| `preempt`  | No       | Evicts lower-priority pods to free resources for higher-priority jobs.                                                  |
+| `reclaim`  | No       | Reclaims resources that a queue borrowed from another queue when the owner queue needs them back.                        |
+| `elect`    | No       | Selects a job for resource reservation. Deprecated — will be removed in a future release.                               |
+| `reserve`  | No       | Reserves nodes for a target job. Deprecated — will be removed in a future release.                                      |
+
+## Tiers and plugins
+
+Plugins implement the scheduling algorithms. Each plugin registers one or more functions (predicates, ordering functions, eviction functions) that actions call during execution.
+
+### How tiers work
+
+Tiers exist to control which plugins are consulted for eviction decisions. The scheduler evaluates tiers in order. If a tier produces a valid eviction candidate set, it does not proceed to the next tier. This lets you prefer conservative eviction policies (fewer pods evicted) before falling back to more aggressive ones.
+
+For most workloads, a single tier is sufficient. Only configure multiple tiers if you need staged eviction behavior for `preempt` or `reclaim`.
+
+### Built-in plugins
+
+| Name           | Key functions                                                          | Description                                                                      |
+| -------------- | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `priority`     | `taskOrderFn`, `jobOrderFn`, `preemptableFn`, `jobStarvingFn`          | Orders jobs and tasks by Kubernetes priority class.                              |
+| `gang`         | `jobValidFn`, `jobReadyFn`, `jobOrderFn`, `preemptableFn`              | Enforces gang scheduling: a job is only considered ready when `minAvailable` pods can be satisfied. |
+| `conformance`  | `preemptableFn`, `reclaimableFn`                                       | Protects critical system pods from eviction.                                     |
+| `drf`          | `queueOrderFn`, `jobOrderFn`, `preemptableFn`, `reclaimFn`             | Dominant Resource Fairness — provides fair shares across queues.                 |
+| `proportion`   | `queueOrderFn`, `reclaimableFn`, `overusedFn`, `allocatableFn`         | Divides cluster resources among queues in proportion to their configured weights. |
+| `capacity`     | `queueOrderFn`, `reclaimableFn`, `overusedFn`, `allocatableFn`         | Elastic capacity management via per-queue `deserved` resource amounts. Replacement for `proportion`. |
+| `overcommit`   | `jobEnqueueableFn`, `jobEnqueuedFn`                                    | Allows cluster to be overcommitted by a configurable factor.                     |
+| `predicates`   | `predicateFn`                                                          | Node filtering: resource fit, GPU sharing, node affinity, taints, and tolerations. |
+| `nodeorder`    | `nodeOrderFn`, `batchNodeOrderFn`                                      | Scores nodes using configurable weights for affinity, resource balance, image locality, and taint toleration. |
+| `binpack`      | `nodeOrderFn`                                                          | Prefers nodes with higher existing utilization to reduce fragmentation.          |
+| `numaaware`    | `predicateFn`, `batchNodeOrderFn`                                      | Considers CPU NUMA topology when binding pods.                                   |
+| `sla`          | `jobOrderFn`, `jobEnqueueableFn`, `jobPipelinedFn`                     | Orders jobs by SLA waiting time.                                                 |
+| `task-topology`| `taskOrderFn`, `nodeOrderFn`                                           | Binds pods with different roles to nodes according to a topology policy.         |
+| `tdm`          | `predicateFn`, `nodeOrderFn`, `preemptableFn`                          | Time-division multiplexing: shares nodes between Kubernetes and other schedulers by time window. |
+| `binpack`      | `nodeOrderFn`                                                          | Bins pods onto the most-utilized nodes to reduce resource fragmentation.         |
+| `extender`     | Multiple                                                               | Delegates scheduling decisions to an external HTTP service.                      |
+
+### Gang plugin configuration
+
+The `gang` plugin supports per-instance boolean flags to selectively enable or disable registered functions:
+
+```yaml
+tiers:
+- plugins:
+  - name: gang
+    enablePreemptable: false   # disable gang-based preemption
+    enableJobOrder: true
+    enableJobReady: true
+    enableJobPipelined: true
+```
+
+### DRF plugin configuration
+
+`drf` provides Dominant Resource Fairness across queues. No arguments are required; enabling it automatically registers queue ordering and preemption functions:
+
+```yaml
+tiers:
+- plugins:
+  - name: drf
+    enablePreemptable: false   # keep DRF for ordering but skip preemption
+```
+
+### Proportion vs. capacity
+
+`proportion` and `capacity` both manage queue resource allocation but use different mechanisms:
+
+<Tabs>
+  <Tab title="proportion (weight-based)">
+    Divides cluster resources by weight ratios. Simpler to configure, suitable when you want relative shares rather than absolute guarantees.
+
+    ```yaml
+    tiers:
+    - plugins:
+      - name: proportion
+    ```
+
+    Queue weight is set on the `Queue` object:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: Queue
+    metadata:
+      name: team-a
+    spec:
+      weight: 2   # receives twice the share of a queue with weight 1
+    ```
+  </Tab>
+  <Tab title="capacity (deserved-amount)">
+    Assigns explicit resource amounts to each queue via the `deserved` field. Queues can borrow idle capacity from each other and reclaim it on demand. Requires the `reclaim` action.
+
+    ```yaml
+    actions: "enqueue, allocate, backfill, reclaim"
+    tiers:
+    - plugins:
+      - name: capacity   # replaces proportion — do not use both
+    ```
+
+    <Warning>
+    `capacity` and `proportion` register conflicting functions. Never enable both plugins in the same configuration.
+    </Warning>
+
+    Queue deserved resources:
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: Queue
+    metadata:
+      name: team-a
+    spec:
+      reclaimable: true
+      deserved:
+        cpu: "4"
+        memory: 16Gi
+    ```
+  </Tab>
+</Tabs>
+
+### Nodeorder plugin weights
+
+The `nodeorder` plugin accepts weight arguments to tune node scoring:
+
+```yaml
+tiers:
+- plugins:
+  - name: nodeorder
+    arguments:
+      nodeaffinity.weight: 1
+      podaffinity.weight: 1
+      leastrequested.weight: 1
+      balancedresource.weight: 1
+      mostrequested.weight: 0
+      tainttoleration.weight: 1
+      imagelocality.weight: 1
+```
+
+### Predicates plugin (node affinity and taints)
+
+The `predicates` plugin handles node filtering including node affinity, taints, tolerations, and GPU sharing:
+
+```yaml
+tiers:
+- plugins:
+  - name: predicates
+    arguments:
+      predicate.GPUSharingEnable: true
+      predicate.CacheEnable: false
+```
+
+### Overcommit factor
+
+The `overcommit` plugin controls how the `enqueue` action estimates available capacity. A factor of `1.2` means the scheduler treats 120% of real idle capacity as available for enqueueing:
+
+```yaml
+tiers:
+- plugins:
+  - name: overcommit
+    arguments:
+      overcommit-factor: "1.2"
+```
+
+## Modifying the configuration
+
+<Steps>
+  <Step title="Edit the ConfigMap">
+    ```bash
+    kubectl edit configmap volcano-scheduler-configmap -n volcano-system
+    ```
+
+    Modify the `volcano-scheduler.conf` value directly in your editor.
+  </Step>
+  <Step title="Verify the change">
+    ```bash
+    kubectl get configmap volcano-scheduler-configmap -n volcano-system -o yaml
+    ```
+  </Step>
+  <Step title="Wait for hot reload">
+    The scheduler watches the ConfigMap for changes and reloads its configuration automatically. No restart is required. Allow up to 60 seconds for the new configuration to take effect.
+  </Step>
+</Steps>
+
+<Tip>
+To apply a configuration from a local file:
+
+```bash
+kubectl create configmap volcano-scheduler-configmap \
+  --from-file=volcano-scheduler.conf=./my-scheduler.conf \
+  -n volcano-system \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+</Tip>
+
+## Dynamic log level
+
+Volcano supports changing the scheduler's log verbosity at runtime without a restart. The scheduler exposes a Unix socket at `/tmp/socks/klog.sock` that accepts level-change requests:
+
+```bash
+sudo curl --unix-socket /tmp/socks/klog.sock \
+  "http://localhost/setlevel?level=5&duration=60s"
+```
+
+This sets verbosity to level 5 for 60 seconds, then reverts automatically.
+
+<Note>
+The log level set via the socket is independent of the `--v` flag in the scheduler's deployment manifest. Changes via the socket are temporary; changes to the deployment flag require a pod restart.
+</Note>
+
+## Per-action configuration
+
+Actions accept arguments through the `configurations` block:
+
+```yaml
+actions: "enqueue, allocate, backfill"
+configurations:
+- name: enqueue
+  arguments:
+    overcommit-factor: "1.5"
+tiers:
+- plugins:
+  - name: gang
+  - name: proportion
+```

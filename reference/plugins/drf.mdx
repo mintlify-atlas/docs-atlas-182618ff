@@ -1,0 +1,142 @@
+---
+title: "DRF Plugin"
+description: Dominant Resource Fairness scheduling for multi-resource fair sharing between queues and jobs.
+keywords: ["DRF", "dominant resource fairness", "fair sharing", "queue ordering", "HDRF"]
+---
+
+The `drf` plugin implements Dominant Resource Fairness (DRF) — a multi-resource fairness algorithm that ensures no single job or queue can monopolize the resource type it demands most. It is primarily used to order queues and jobs during the allocate action.
+
+## DRF algorithm overview
+
+In a cluster with multiple resource types (CPU, memory, GPU, etc.), a job's **dominant resource** is the resource type for which its allocation represents the highest fraction of the total cluster capacity.
+
+For example, if a cluster has 100 CPU cores and 200 GB of memory:
+- A job allocated 40 CPUs and 20 GB has shares of 40% (CPU) and 10% (memory). Its dominant resource is CPU with a dominant share of 0.40.
+- A job allocated 10 CPUs and 100 GB has shares of 10% (CPU) and 50% (memory). Its dominant resource is memory with a dominant share of 0.50.
+
+DRF schedules the job with the **lowest dominant share** first, so that over time both jobs receive a fair allocation of their respective bottleneck resource.
+
+The dominant share is computed in `calculateShare`:
+
+```go
+func (drf *drfPlugin) calculateShare(allocated, totalResource *api.Resource) (string, float64) {
+    res := float64(0)
+    dominantResource := ""
+    for _, rn := range totalResource.ResourceNames() {
+        share := helpers.Share(allocated.Get(rn), totalResource.Get(rn))
+        if share > res {
+            res = share
+            dominantResource = string(rn)
+        }
+    }
+    return dominantResource, res
+}
+```
+
+## How the DRF plugin works
+
+The plugin registers the following hooks when a scheduler session opens:
+
+| Hook | Behavior |
+|------|---------|
+| `JobOrderFn` | Orders jobs by ascending dominant share — the job with the smallest share is scheduled first |
+| `QueueOrderFn` (HDRF only) | Orders queues using a hierarchical DRF comparison that accounts for queue weights |
+| `PreemptableFn` | A task can be preempted if doing so brings the preemptee's share above the preemptor's share |
+| `ReclaimableFn` (HDRF only) | Reclaims resources when the reclaimant's queue has a lower hierarchical share than the reclaimee's |
+
+On each allocate or deallocate event, the plugin updates the affected job's `allocated` resource and recomputes its dominant share. This ensures the ordering remains accurate throughout the scheduling cycle.
+
+## Hierarchical DRF (HDRF)
+
+When `enabledHierarchy` is set to `true` in the plugin configuration, the DRF plugin uses a hierarchical tree to compare queues. Each node in the tree represents a queue or namespace, and shares are propagated upward using a weighted aggregation.
+
+Saturated nodes (nodes where the job's demand is fully met) are given the lowest scheduling priority so that unsatiated nodes are served first.
+
+<Note>
+HDRF is designed for multi-tenant clusters where queues are organized into a hierarchy (e.g., department → team → project). It requires the queue `hierarchy` and `weights` fields to be set on Queue objects.
+</Note>
+
+## DRF vs proportion
+
+<Tabs>
+  <Tab title="DRF">
+    - Computes fairness based on the **dominant resource** (whichever of CPU, memory, GPU the job uses most).
+    - Naturally handles heterogeneous workloads: CPU-heavy jobs and memory-heavy jobs get independent fair shares.
+    - Does not require pre-assigning weight fractions to queues.
+    - Best for clusters where workload resource profiles vary widely.
+  </Tab>
+  <Tab title="Proportion">
+    - Divides cluster resources among queues according to explicit **weight ratios**.
+    - Simple to reason about: a queue with weight 2 gets twice the share of a queue with weight 1.
+    - Treats all resource types equally under the same weight.
+    - Best for clusters with predictable workload profiles.
+  </Tab>
+</Tabs>
+
+Use DRF when your queues mix CPU-bound and memory-bound jobs. Use proportion when you want explicit, weight-based guarantees.
+
+## When to use DRF
+
+- Mixed workloads: some jobs are CPU-heavy (e.g., data processing), others are memory-heavy (e.g., in-memory databases or large model inference).
+- You want automatic fairness without manually tuning queue weights for each resource type.
+- You use hierarchical queues and want fairness to propagate through the hierarchy.
+
+## Configuration
+
+<Steps>
+  <Step title="Open the scheduler ConfigMap">
+    ```bash
+    kubectl edit cm -n volcano-system volcano-scheduler-configmap
+    ```
+  </Step>
+  <Step title="Add the drf plugin to the second tier">
+    ```yaml
+    kind: ConfigMap
+    apiVersion: v1
+    metadata:
+      name: volcano-scheduler-configmap
+      namespace: volcano-system
+    data:
+      volcano-scheduler.conf: |
+        actions: "enqueue, allocate, backfill, preempt"
+        tiers:
+        - plugins:
+          - name: priority
+          - name: gang
+          - name: conformance
+        - plugins:
+          - name: drf
+          - name: predicates
+          - name: proportion
+          - name: nodeorder
+          - name: binpack
+    ```
+  </Step>
+  <Step title="Enable hierarchical DRF (optional)">
+    To use HDRF, set `enabledHierarchy: true` and configure `hierarchy` and `weights` on your Queue objects:
+
+    ```yaml
+    - name: drf
+      enabledHierarchy: true
+    ```
+  </Step>
+</Steps>
+
+## Example: two queues with different resource profiles
+
+Assume a cluster with 100 CPU cores and 100 GB of memory, and two queues:
+
+- **queue-compute**: runs CPU-heavy jobs; currently allocated 40 CPU / 10 GB.
+  - CPU share: 40%, memory share: 10% → dominant share = 0.40 (CPU)
+- **queue-memory**: runs memory-heavy jobs; currently allocated 5 CPU / 50 GB.
+  - CPU share: 5%, memory share: 50% → dominant share = 0.50 (memory)
+
+DRF will schedule `queue-compute` next because its dominant share (0.40) is lower than `queue-memory`'s (0.50), even though `queue-compute` has consumed more CPU in absolute terms.
+
+Over many cycles, both queues converge toward a dominant share of 0.50, meaning each queue receives 50% of its bottleneck resource — a fair outcome regardless of the resource type.
+
+## Limitations
+
+- DRF does not enforce hard resource caps on queues. Use the `capacity` plugin alongside DRF if you need hard ceilings.
+- In very heterogeneous clusters (many extended resources, GPUs of different types), the dominant resource may shift unpredictably between cycles. Monitor `volcano_queue_share` metrics to validate behavior.
+- DRF and proportion are both queue-ordering plugins. Only one should be active at a time; running both produces undefined ordering behavior.

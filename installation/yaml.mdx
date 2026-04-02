@@ -1,0 +1,90 @@
+---
+title: "Install with YAML"
+description: Deploy Volcano on an existing Kubernetes cluster using kubectl and YAML manifests.
+---
+
+YAML-based installation is the quickest way to get Volcano running on an existing cluster without a Helm setup. It works on both x86\_64 and arm64 architectures.
+
+## Prerequisites
+
+- Kubernetes 1.24+
+- `kubectl` configured to access your cluster
+
+<Note>
+  For Kubernetes v1.17 and above, CRDs under `config/crd/bases` are used (recommended). For Kubernetes v1.16 and below, use `config/crd/v1beta1` (deprecated).
+</Note>
+
+## Install the official release
+
+Apply the all-in-one development manifest directly from the Volcano repository:
+
+```bash
+kubectl apply -f https://raw.githubusercontent.com/volcano-sh/volcano/master/installer/volcano-development.yaml
+```
+
+This creates the `volcano-system` namespace and deploys the admission controller, controller manager, and scheduler.
+
+<Tip>
+  This manifest is updated on each commit to `master`. For a pinned release, replace `master` with a specific tag such as `v1.14.0`.
+</Tip>
+
+## Verify the installation
+
+```bash
+kubectl get all -n volcano-system
+```
+
+Expected output:
+
+```
+NAME                                       READY   STATUS      RESTARTS   AGE
+pod/volcano-admission-5bd5756f79-dnr4l     1/1     Running     0          96s
+pod/volcano-controllers-687948d9c8-nw4b4   1/1     Running     0          96s
+pod/volcano-scheduler-94998fc64-4z8kh      1/1     Running     0          96s
+
+NAME                                TYPE        CLUSTER-IP      EXTERNAL-IP   PORT(S)   AGE
+service/volcano-admission-service   ClusterIP   10.98.152.108   <none>        443/TCP   96s
+
+NAME                                  READY   UP-TO-DATE   AVAILABLE   AGE
+deployment.apps/volcano-admission     1/1     1            1           96s
+deployment.apps/volcano-controllers   1/1     1            1           96s
+deployment.apps/volcano-scheduler     1/1     1            1           96s
+
+NAME                                             DESIRED   CURRENT   READY   AGE
+replicaset.apps/volcano-admission-5bd5756f79     1         1         1       96s
+replicaset.apps/volcano-controllers-687948d9c8   1         1         1       96s
+replicaset.apps/volcano-scheduler-94998fc64      1         1         1       96s
+
+NAME                               COMPLETIONS   DURATION   AGE
+job.batch/volcano-admission-init   1/1           48s        96s
+```
+
+All three deployments (`volcano-admission`, `volcano-controllers`, `volcano-scheduler`) should show `READY 1/1` before submitting workloads.
+
+## Install from source (local development)
+
+If you do not have a Kubernetes cluster available, use the provided script to spin up a local cluster with [kind](https://kind.sigs.k8s.io/) and install Volcano from the source tree in one step:
+
+```bash
+./hack/local-up-volcano.sh
+```
+
+<Warning>
+  `local-up-volcano.sh` is currently only supported on x86\_64. It is intended for development and testing, not production use.
+</Warning>
+
+## Install volcano-agent
+
+Volcano Agent enables CPU and memory colocation features (over-subscription of offline workload resources on nodes). Refer to the [Colocation documentation](https://volcano.sh/en/docs/colocation) for installation steps and configuration options.
+
+## Uninstall
+
+To remove all Volcano resources applied from the manifest:
+
+```bash
+kubectl delete -f https://raw.githubusercontent.com/volcano-sh/volcano/master/installer/volcano-development.yaml
+```
+
+<Note>
+  This removes all Volcano workloads and configuration but does not delete any batch jobs or queues that were created after installation.
+</Note>

@@ -1,0 +1,266 @@
+---
+title: "Performance tuning"
+description: "Tune Volcano for large-scale clusters with thousands of nodes and concurrent jobs."
+keywords: ["volcano", "performance", "tuning", "large-scale", "worker-threads", "webhook", "bottleneck"]
+---
+
+This page covers the key parameters and configurations that affect Volcano's scheduling throughput and latency in large-scale clusters. The findings summarized here are based on systematic performance testing with up to 10,000 concurrent pods across a range of Job shapes.
+
+## Key findings
+
+Before diving into individual parameters, these are the most impactful factors identified through large-scale benchmarking:
+
+<CardGroup cols={2}>
+  <Card title="Webhook timeout" icon="clock">
+    The default 10-second webhook timeout causes near-total pod creation failure under high-concurrency loads. Increase to 30 seconds as a first step.
+  </Card>
+  <Card title="Controller worker threads" icon="sliders">
+    The `--worker-threads` parameter has a V-shaped performance curve. Too few underutilizes CPU; too many saturates the API server. Tune based on your Job count.
+  </Card>
+  <Card title="Gang scheduling advantage" icon="chart-line">
+    When gang scheduling is enabled, Volcano significantly outperforms other schedulers. Allocate sufficient resources to Volcano components to realize this advantage.
+  </Card>
+  <Card title="API server contention" icon="triangle-exclamation">
+    The controller (pod creation) and scheduler (pod binding) both write to the API server. This contention produces stair-step throughput stalls and is the root cause of alternating performance patterns.
+  </Card>
+</CardGroup>
+
+## Webhook configuration
+
+### Timeout
+
+The `volcano-admission` webhooks have a default `timeoutSeconds` of 10. Under large-scale pod creation (thousands of pods per second), the admission service cannot process all requests within this window, causing cascading failures.
+
+In a benchmark with 20 Jobs × 500 pods, the default configuration produced:
+
+| Metric                    | Value   |
+| ------------------------- | ------- |
+| Total pod creation requests | 526,767 |
+| Successful creations      | 712     |
+| Failed (webhook timeout)  | 520,518 |
+| Failure rate              | 98.7%   |
+
+**Fix:** Increase the timeout to 30 seconds in all webhook configurations.
+
+```bash
+# Apply to all volcano admission webhook configurations
+kubectl get mutatingwebhookconfigurations,validatingwebhookconfigurations \
+  -o name | grep volcano | xargs -I{} kubectl patch {} \
+  --type='json' \
+  -p='[{"op":"replace","path":"/webhooks/0/timeoutSeconds","value":30}]'
+```
+
+Or patch your Helm values / deployment YAMLs directly:
+
+```yaml
+# In volcano-admission-service webhook configuration
+timeoutSeconds: 30   # default is 10
+```
+
+### Admission service resources
+
+The admission service itself needs sufficient CPU and memory to handle concurrent webhook calls. Recommended resources by cluster size:
+
+<Tabs>
+  <Tab title="Small (< 100 nodes)">
+    ```yaml
+    resources:
+      requests:
+        cpu: "500m"
+        memory: "500Mi"
+      limits:
+        cpu: "2000m"
+        memory: "2000Mi"
+    ```
+  </Tab>
+  <Tab title="Medium (100–1000 nodes)">
+    ```yaml
+    resources:
+      requests:
+        cpu: "1000m"
+        memory: "1500Mi"
+      limits:
+        cpu: "2500m"
+        memory: "3000Mi"
+    ```
+
+    As a rule of thumb: for every additional 100 nodes (or 10,000 pods), increase the CPU request by 500m and the memory request by 1,000Mi. Set the CPU limit 1,500m above the request and the memory limit 1,000Mi above the request.
+  </Tab>
+  <Tab title="Large (1000+ nodes)">
+    ```yaml
+    resources:
+      requests:
+        cpu: "4000m"
+        memory: "6800Mi"
+      limits:
+        cpu: "5500m"
+        memory: "7800Mi"
+    ```
+
+    For a 2,000-node, 20,000-pod cluster:
+    - CPU request: interpolate from `node_count × pod_scale` table, rounded up
+    - Memory request: `(node_count / 1000) × 2.4Gi + (pod_scale / 10000) × 1Gi`
+
+    Example: 2,000 nodes, 20,000 pods → `2 × 2.4Gi + 2 × 1Gi = 6.8Gi`
+  </Tab>
+</Tabs>
+
+## Controller worker threads
+
+The `volcano-controller-manager` processes Jobs using a pool of worker goroutines. The `--worker-threads` flag (default: `50`) sets the pool size.
+
+### How it works
+
+Each worker is assigned Jobs via consistent hashing on the Job key. This guarantees that all operations for a given Job are always handled by the same goroutine, preventing race conditions on pod creation and PodGroup state. The implication is that parallelism scales with the number of distinct Jobs, not with pod count.
+
+A worker blocks while waiting for all pods in a Job to be created (via `waitCreationGroup.Wait()`), so a Job with 500 pods holds a worker goroutine for the entire duration of those 500 API server calls.
+
+### V-shaped performance curve
+
+Experiments across values of 1, 5, 10, 25, 50, 100, 150, 200, 400, and 600 workers show a characteristic V-shape:
+
+- **Too few threads**: Workers quickly exhaust their computation, then block waiting on API server I/O. CPU is underutilized.
+- **Optimal range**: Workers keep the CPU busy and overlap I/O waits effectively.
+- **Too many threads**: Thread overhead and API server contention increase. Multiple goroutines compete for etcd write capacity, causing retries and degrading throughput.
+
+### Recommended values
+
+| Cluster profile                          | Recommended `--worker-threads` |
+| ---------------------------------------- | ------------------------------- |
+| Few large Jobs (< 100 Jobs, many pods)   | 25–50 (default)                 |
+| Medium mix (100–500 Jobs)                | 50–100                          |
+| Many small Jobs (> 500 Jobs, few pods)   | 100–200                         |
+
+Set the flag in the controller-manager deployment:
+
+```yaml
+containers:
+- name: volcano-controller-manager
+  args:
+  - --worker-threads=100
+```
+
+Or via Helm:
+
+```yaml
+# values.yaml
+custom:
+  controller_manager:
+    kube_api_qps: 50
+    kube_api_burst: 100
+    worker_threads: 100
+```
+
+<Warning>
+Do not blindly maximize `--worker-threads`. In tests with 10,000 Jobs × 1 pod, pushing from 200 to 600 threads increased total scheduling time rather than decreasing it. Profile your specific workload shape before tuning.
+</Warning>
+
+## Scheduler and controller API server contention
+
+The scheduler (which binds pods to nodes) and the controller (which creates pods) both write to the Kubernetes API server concurrently. These are independent components with no direct coordination, so under load their write bursts interleave:
+
+- The controller batches all pod creations for a Job and writes them simultaneously.
+- The scheduler binds pods by updating their `nodeName` field.
+- Both operations target the same pod objects and etcd keys, triggering optimistic concurrency retries.
+
+This produces a macroscopic "stair-step stall" pattern in throughput metrics: CREATE throughput surges while SCHEDULE stalls, then they swap.
+
+### Mitigation strategies
+
+- **Reduce Job count where possible**: Fewer Jobs means fewer concurrent batch writes from the controller, reducing interleaving with the scheduler.
+- **Use Gang scheduling**: When gang scheduling is active, the scheduler's bind operations are batched more efficiently, improving overall throughput.
+- **Tune `--kube-api-qps` and `--kube-api-burst`**: Rate-limit the controller's API calls to reduce contention peaks.
+
+```yaml
+containers:
+- name: volcano-controller-manager
+  args:
+  - --kube-api-qps=50
+  - --kube-api-burst=100
+```
+
+## Scheduler component resources
+
+The `volcano-scheduler` and `volcano-controller-manager` resource needs scale with node and pod count. Apply the same formula as the admission service:
+
+- CPU request: derived from `node_count × pod_scale` interpolation table
+- Memory request: `(node_count / 1000) × 2.4Gi + (pod_scale / 10000) × 1Gi`
+
+For clusters under 100 nodes, the default `500m` CPU and `500Mi` memory requests are adequate.
+
+## Cluster size reference
+
+<AccordionGroup>
+  <Accordion title="Small cluster (< 100 nodes, < 1,000 concurrent pods)">
+    Default settings are generally sufficient. Consider these adjustments:
+
+    - Set webhook `timeoutSeconds: 30` as a precaution.
+    - Leave `--worker-threads` at the default 50.
+    - Monitor scheduler cycle duration; alert if it exceeds 5 seconds.
+  </Accordion>
+  <Accordion title="Medium cluster (100–500 nodes, 1,000–10,000 concurrent pods)">
+    - Set webhook `timeoutSeconds: 30`.
+    - Increase admission service resources to the medium tier.
+    - Tune `--worker-threads` to 100 if running > 200 concurrent Jobs.
+    - Enable the `proportion` or `capacity` plugin with `reclaim` action to prevent queue starvation.
+    - Set `--kube-api-qps=50` and `--kube-api-burst=100` on the controller.
+  </Accordion>
+  <Accordion title="Large cluster (500+ nodes, > 10,000 concurrent pods)">
+    - Set webhook `timeoutSeconds: 30`.
+    - Provision admission service resources using the large-cluster formula.
+    - Tune `--worker-threads` to 100–200 based on Job count benchmarking.
+    - Set `--kube-api-qps=100` and `--kube-api-burst=200` on the controller.
+    - Enable Gang scheduling for all batch workloads — Volcano's throughput advantage over other schedulers is most pronounced in this scenario.
+    - Consider running a dedicated high-priority queue for latency-sensitive jobs.
+    - Evaluate disabling unused webhooks to reduce admission overhead (move validation to controller-side checks or CRD CEL rules).
+  </Accordion>
+</AccordionGroup>
+
+## Metrics to monitor
+
+Use these metrics to identify performance issues before they affect workloads:
+
+| Metric                                    | What to watch for                                         |
+| ----------------------------------------- | --------------------------------------------------------- |
+| `volcano_scheduler_scheduling_latency_seconds` | Latency spikes indicate scheduling cycle overload    |
+| `volcano_queue_pending_pods_count`        | Sustained high pending count signals resource shortage or misconfiguration |
+| `kube_pod_status_phase{phase="Pending"}`  | Rising unscheduled pods despite available nodes           |
+| `apiserver_request_duration_seconds`      | Elevated API server latency points to contention          |
+| `volcano_scheduler_e2e_scheduling_latency_seconds` | End-to-end time from job submit to pod binding     |
+
+<Tip>
+Volcano exposes Prometheus metrics on port 8080 of the scheduler pod. See the [monitoring installation guide](/installation/monitoring) for setup instructions.
+</Tip>
+
+## Common bottlenecks
+
+<AccordionGroup>
+  <Accordion title="Pod creation failures at scale">
+    **Symptom**: Many pods fail to create; audit logs show `context deadline exceeded` on `validatepod.volcano.sh`.
+
+    **Cause**: Webhook timeout too short for the admission service to handle the request volume.
+
+    **Fix**: Increase `timeoutSeconds` on all volcano admission webhooks to 30 seconds. Increase admission service CPU and memory resources.
+  </Accordion>
+  <Accordion title="Stair-step throughput stalls">
+    **Symptom**: Pod creation and scheduling throughput alternate between surges and stalls; neither stalls at the same time.
+
+    **Cause**: The controller and scheduler are contending for API server write capacity. This is expected behavior under high concurrency.
+
+    **Fix**: Reduce `--worker-threads` if above the optimal range. Rate-limit the controller with `--kube-api-qps` and `--kube-api-burst`. Reduce Job fragmentation (fewer Jobs with more pods per Job) where the workload permits.
+  </Accordion>
+  <Accordion title="High scheduling latency with many small Jobs">
+    **Symptom**: Scheduling cycle takes several seconds; throughput is lower than expected even with sufficient resources.
+
+    **Cause**: Volcano's Job management overhead scales with Job count, not pod count. 10,000 Jobs × 1 pod is more expensive than 1 Job × 10,000 pods.
+
+    **Fix**: Consolidate workloads into fewer, larger Jobs where possible. If fine-grained Job granularity is required, increase `--worker-threads` and tune `--kube-api-qps`.
+  </Accordion>
+  <Accordion title="Scheduling performance degradation after version upgrade">
+    **Symptom**: Scheduling metrics worsen after upgrading Volcano.
+
+    **Cause**: Version upgrades rarely change core scheduling performance; the bottlenecks described here are architectural.
+
+    **Fix**: Re-profile the specific workload shape. Configuration changes (webhook timeout, worker threads) typically have more impact than version changes.
+  </Accordion>
+</AccordionGroup>

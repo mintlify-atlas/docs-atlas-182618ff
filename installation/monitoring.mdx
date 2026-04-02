@@ -1,0 +1,132 @@
+---
+title: "Monitoring"
+description: Set up Prometheus metrics and Grafana dashboards for Volcano.
+---
+
+Volcano exposes Prometheus-compatible metrics from its scheduler and controller components. The project ships a `volcano-monitoring.yaml` manifest that deploys a full monitoring stack, including Prometheus, kube-state-metrics, and Grafana with pre-built Volcano dashboards — all into a dedicated `volcano-monitoring` namespace.
+
+<Note>
+  Install Volcano before setting up monitoring. See [Install with Helm](/installation/helm) or [Install with YAML](/installation/yaml).
+</Note>
+
+## Install the monitoring stack
+
+From the root of the Volcano source tree:
+
+```bash
+kubectl create -f installer/volcano-monitoring.yaml
+```
+
+This deploys the following into the `volcano-monitoring` namespace:
+
+| Component | Description |
+|---|---|
+| Prometheus | Scrapes metrics from Volcano components, Kubernetes API, nodes, and pods |
+| kube-state-metrics | Exposes Kubernetes object-level metrics (jobs, pods, queues) |
+| Grafana | Visualises metrics with pre-loaded Volcano dashboards |
+
+## Verify the deployment
+
+```bash
+kubectl get pods -n volcano-monitoring
+```
+
+All pods should reach `Running` status before accessing the dashboards.
+
+## Access Prometheus
+
+Prometheus is exposed as a `NodePort` service on port `30003`:
+
+```bash
+kubectl get svc prometheus-service -n volcano-monitoring
+```
+
+Open `http://<node-ip>:30003` in your browser to access the Prometheus UI.
+
+## Access the Grafana dashboard
+
+Grafana is exposed as a `NodePort` service on port `30004`:
+
+```bash
+kubectl get svc grafana -n volcano-monitoring
+```
+
+Open `http://<node-ip>:30004` in your browser. The default Grafana credentials are `admin` / `admin`.
+
+<Tip>
+  Change the Grafana admin password on first login, especially in shared or non-local environments.
+</Tip>
+
+## Pre-built dashboards
+
+The monitoring manifest provisions five Grafana dashboards automatically:
+
+| Dashboard | Description |
+|---|---|
+| **Volcano Global Overview** | Cluster-wide view: scheduled tasks per hour, total nodes, running/pending jobs |
+| **Volcano Queue Overview** | Per-queue breakdown of running and finished jobs |
+| **Volcano Namespace Overview** | Per-namespace job counts and resource usage |
+| **Volcano Scheduler Internal** | Scheduler latency (P95 e2e scheduling latency), algorithm performance |
+| **Volcano Scheduler Queue** | Per-queue CPU and memory: request, allocated, and deserved values |
+
+## Key Prometheus metrics
+
+The following metrics are emitted by Volcano components and are available in Prometheus once `custom.metrics_enable` or the per-component metrics flags are enabled in the Helm chart:
+
+### Scheduler metrics
+
+| Metric | Description |
+|---|---|
+| `volcano_e2e_scheduling_latency_milliseconds` | End-to-end scheduling latency histogram |
+| `volcano_scheduling_algorithm_latency_milliseconds` | Per-algorithm plugin latency |
+| `volcano_unschedulable_task_count` | Number of tasks that could not be scheduled |
+| `volcano_preemption_victims` | Number of pods preempted per scheduling cycle |
+
+### Queue metrics
+
+| Metric | Description |
+|---|---|
+| `volcano_queue_allocated_milli_cpu` | CPU millicores currently allocated to a queue |
+| `volcano_queue_request_milli_cpu` | CPU millicores requested by a queue |
+| `volcano_queue_deserved_milli_cpu` | CPU millicores a queue is entitled to |
+| `volcano_queue_allocated_memory_bytes` | Memory bytes allocated to a queue |
+| `volcano_queue_request_memory_bytes` | Memory bytes requested by a queue |
+
+### Job and pod metrics
+
+Exposed via kube-state-metrics with Volcano-specific extensions:
+
+| Metric | Description |
+|---|---|
+| `kube_pod_volcano_container_status_running` | Running pod count, labelled by queue |
+
+<Note>
+  Enable metrics in the Helm chart by setting `custom.metrics_enable: true`, or enable per-component metrics with `custom.scheduler_metrics_enable: true` and `custom.controller_metrics_enable: true`.
+</Note>
+
+## Node-level metrics with volcano-agent
+
+For colocation scenarios where online and offline workloads share nodes, install **volcano-agent** to expose node-level resource over-subscription and eviction metrics. See the [Colocation documentation](https://volcano.sh/en/docs/colocation) for setup instructions.
+
+<Warning>
+  Without volcano-agent, node-level colocation metrics are not available in Prometheus. Standard pod and queue metrics are unaffected.
+</Warning>
+
+## Scrape configuration
+
+Prometheus is configured to scrape the following targets automatically:
+
+- Kubernetes API servers
+- Kubernetes nodes (kubelet metrics)
+- Kubernetes nodes (cAdvisor metrics)
+- All pods annotated with `prometheus.io/scrape: "true"`
+- All services annotated with `prometheus.io/scrape: "true"`
+- kube-state-metrics at `kube-state-metrics.volcano-monitoring.svc.cluster.local:8080`
+
+Volcano's admission, controller, and scheduler pods include the appropriate annotations when metrics are enabled, so no additional scrape configuration is required.
+
+## Uninstall
+
+```bash
+kubectl delete -f installer/volcano-monitoring.yaml
+```

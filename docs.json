@@ -1,122 +1,109 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Volcano",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#0c0c0c",
+    "light": "#c3c3c3",
+    "dark": "#ef3e1c"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/4064298c-26af-4036-883d-3f599faff4f9.svg",
+  "logo": {
+    "light": "https://media.brand.dev/a189dfe6-396a-47a9-83b5-fc13e066f1a1.svg",
+    "dark": "https://media.brand.dev/37803ce2-daeb-4e15-942d-aadfa5b9cfbf.png"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/volcano-sh/volcano"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/volcano-sh/volcano"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "architecture"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Installation",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "installation/helm",
+              "installation/yaml",
+              "installation/monitoring"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Core Concepts",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "concepts/job",
+              "concepts/queue",
+              "concepts/podgroup",
+              "concepts/scheduling-actions"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Workload Guides",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "workloads/pytorch",
+              "workloads/tensorflow",
+              "workloads/spark",
+              "workloads/mpi",
+              "workloads/ray"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/configuration",
+              "operations/performance-tuning",
+              "operations/troubleshooting"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "Reference",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Scheduler Plugins",
             "pages": [
-              "api-reference/introduction"
+              "reference/plugins/gang",
+              "reference/plugins/drf",
+              "reference/plugins/capacity",
+              "reference/plugins/binpack",
+              "reference/plugins/network-topology"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "CLI Reference",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "reference/cli/vsub",
+              "reference/cli/vjobs",
+              "reference/cli/vqueues"
+            ]
+          },
+          {
+            "group": "API Reference",
+            "pages": [
+              "reference/api/job",
+              "reference/api/queue",
+              "reference/api/podgroup"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

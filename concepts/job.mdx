@@ -1,0 +1,281 @@
+---
+title: "Volcano Job"
+description: "The batch.volcano.sh/v1alpha1 Job resource — tasks, lifecycle policies, plugins, and status."
+keywords: ["volcano", "job", "batch", "gang scheduling", "tasks", "lifecycle policy"]
+---
+
+A Volcano Job (`batch.volcano.sh/v1alpha1`) is a multi-task batch workload that groups pods into a cohesive scheduling unit. Unlike a Kubernetes Job, a Volcano Job defines multiple pod templates (tasks), enforces gang scheduling via `minAvailable`, and provides a rich lifecycle policy system for handling failures and completions.
+
+**Short names:** `vcjob`, `vj`
+
+## Relationship to PodGroup
+
+When you create a Volcano Job, the job controller automatically creates a corresponding [PodGroup](/concepts/podgroup). The PodGroup is the primitive the Volcano scheduler uses for gang scheduling decisions. The Job's `minAvailable` field maps directly to the PodGroup's `minMember`.
+
+```
+Job ──creates──► PodGroup  (gang scheduling unit)
+     ──creates──► Pods      (one per task × replicas)
+```
+
+## Spec fields
+
+<ParamField body="schedulerName" type="string">
+  The scheduler to use for all pods in this job. Set to `volcano` to use the Volcano scheduler. This value becomes the default `spec.schedulerName` for every pod template in `tasks`.
+</ParamField>
+
+<ParamField body="minAvailable" type="integer" default="sum of task replicas">
+  The minimum number of pods that must be running simultaneously for the job to transition to `Running`. This is the gang scheduling threshold. If the cluster cannot satisfy `minAvailable` pods at once, no pods are started.
+</ParamField>
+
+<ParamField body="tasks" type="[]TaskSpec" required>
+  An array of task specifications. Each task defines a pod template and a replica count. A job must have at least one task.
+
+  <Expandable title="TaskSpec fields">
+    <ParamField body="name" type="string">
+      Unique name for the task within the job (e.g., `ps`, `worker`, `master`).
+    </ParamField>
+    <ParamField body="replicas" type="integer">
+      Number of pods to create for this task.
+    </ParamField>
+    <ParamField body="minAvailable" type="integer" default="replicas">
+      Minimum pods of this task that must run. Overrides the job-level `minAvailable` for this specific task.
+    </ParamField>
+    <ParamField body="template" type="v1.PodTemplateSpec" required>
+      The Kubernetes pod template spec for this task.
+    </ParamField>
+    <ParamField body="policies" type="[]LifecyclePolicy">
+      Task-level lifecycle policies. These override job-level policies for pods in this task.
+    </ParamField>
+    <ParamField body="dependsOn" type="DependsOn">
+      Declares dependencies on other tasks. The scheduler will not start this task until the specified tasks reach the required state. The `iteration` field controls whether `any` or `all` named tasks must satisfy the condition.
+    </ParamField>
+    <ParamField body="maxRetry" type="integer" default="3">
+      Maximum retries for this task before it is marked failed.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="policies" type="[]LifecyclePolicy">
+  Default lifecycle policies applied to all tasks. A task's own `policies` field overrides these. Each policy maps an event (or list of events) to an action that the job controller takes.
+</ParamField>
+
+<ParamField body="plugins" type="map[string][]string">
+  A map of plugin name to plugin arguments. Plugins inject environment, service discovery, or SSH access into all task pods. Common plugins:
+
+  | Plugin | Purpose |
+  |--------|---------|
+  | `env` | Sets `VK_TASK_INDEX` in each container for task identity |
+  | `svc` | Creates a headless Service and writes host files so pods can communicate |
+  | `ssh` | Configures passwordless SSH between pods (for MPI workloads) |
+</ParamField>
+
+<ParamField body="queue" type="string" default="default">
+  The name of the Queue this job belongs to. The queue controls resource allocation weight and capacity. Must match an existing `Queue` resource.
+</ParamField>
+
+<ParamField body="maxRetry" type="integer" default="3">
+  Maximum number of times the job is restarted before being marked `Failed`.
+</ParamField>
+
+<ParamField body="volumes" type="[]VolumeSpec">
+  Shared volumes mounted across all task pods. Each entry specifies a `mountPath` and optionally a `volumeClaimName` (existing PVC) or an inline `volumeClaim` spec (new PVC). If neither is set, an `emptyDir` is used.
+</ParamField>
+
+<ParamField body="priorityClassName" type="string">
+  A Kubernetes `PriorityClass` name. Higher priority jobs are scheduled before lower priority jobs within the same queue.
+</ParamField>
+
+<ParamField body="ttlSecondsAfterFinished" type="integer">
+  If set, the job is automatically deleted this many seconds after it reaches a terminal phase (`Completed` or `Failed`). Set to `0` to delete immediately.
+</ParamField>
+
+<ParamField body="minSuccess" type="integer">
+  Minimum number of pods that must succeed for the job to be considered complete.
+</ParamField>
+
+## Lifecycle phases
+
+A Volcano Job transitions through the following phases:
+
+| Phase | Description |
+|-------|-------------|
+| `Pending` | Job is accepted and waiting in the queue for a scheduling decision |
+| `Aborting` | Abort has been triggered; waiting for pods to be released |
+| `Aborted` | Job was aborted by a user command or lifecycle policy; can be resumed |
+| `Running` | At least `minAvailable` pods are running |
+| `Restarting` | Restart triggered; waiting for pods to be released and recreated |
+| `Completing` | Required tasks have completed; job is cleaning up remaining pods |
+| `Completed` | All tasks completed successfully |
+| `Terminating` | Termination triggered; waiting for pods to be released |
+| `Terminated` | Job finished unexpectedly due to an event |
+| `Failed` | Job reached `maxRetry` restarts without succeeding |
+
+<Note>
+`Aborting`, `Restarting`, and `Terminating` are transient states that prevent race conditions. For example, multiple `PodEvicted` events generated during termination do not re-trigger actions while the job is already in `Terminating`.
+</Note>
+
+## Lifecycle policies
+
+Lifecycle policies define how the job controller reacts to events. Each `LifecyclePolicy` entry specifies an event (or list of events) and the action to take. Policies can be set at the job level (applying to all tasks) or at the task level (overriding job-level policies for that task).
+
+### Events
+
+| Event | Description |
+|-------|-------------|
+| `PodFailed` | A pod in the job entered the `Failed` phase |
+| `PodEvicted` | A pod was evicted from a node |
+| `PodPending` | A pod is in `Pending` state (typically used with a timeout) |
+| `PodRunning` | A pod entered the `Running` phase |
+| `TaskCompleted` | All pods in a task have succeeded |
+| `TaskFailed` | A task finished unexpectedly |
+| `Unknown` | The job entered an unknown state (e.g., some pods unschedulable while others run) |
+| `*` | Matches all events |
+
+### Actions
+
+| Action | Description |
+|--------|-------------|
+| `RestartJob` | Evict all pods and recreate the entire job |
+| `AbortJob` | Evict all pods; no pods are recreated; job can be resumed with `ResumeJob` |
+| `TerminateJob` | Evict all pods permanently; job cannot be resumed |
+| `CompleteJob` | Kill any remaining pods and mark the job as `Completed` |
+| `RestartTask` | Restart only the affected task (cannot be used with job-level events like `Unknown`) |
+| `RestartPod` | Restart only the affected pod |
+| `RestartPartition` | Delete and recreate all pods in the partition group of the affected pod |
+| `ResumeJob` | Resume an aborted job |
+
+<Tip>
+Policies in `spec.policies` apply to all tasks. Policies in `spec.tasks[*].policies` override the job-level policy for that specific task. This lets you restart the entire job when the `ps` (parameter server) fails, but only restart individual `worker` pods when a worker fails.
+</Tip>
+
+## Complete example
+
+The following example runs a TensorFlow distributed training job with a parameter server and two workers. If any pod is evicted, the entire job restarts. When the workers complete, the job is marked complete.
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: tensorflow-dist-mnist
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  queue: default
+  maxRetry: 5
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  plugins:
+    env: []
+    svc: []
+  tasks:
+    - name: ps
+      replicas: 1
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/dist-mnist-tf-example:0.0.1
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+          restartPolicy: Never
+    - name: worker
+      replicas: 2
+      policies:
+        - event: TaskCompleted
+          action: CompleteJob
+      template:
+        spec:
+          containers:
+            - name: tensorflow
+              image: volcanosh/dist-mnist-tf-example:0.0.1
+              ports:
+                - containerPort: 2222
+                  name: tfjob-port
+          restartPolicy: Never
+```
+
+A simpler single-task example using the `test-job` from the Volcano repository:
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: test-job
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  plugins:
+    ssh: []
+    env: []
+    svc: []
+  maxRetry: 5
+  queue: default
+  tasks:
+    - replicas: 6
+      name: default-nginx
+      template:
+        metadata:
+          name: web
+        spec:
+          containers:
+            - image: nginx
+              imagePullPolicy: IfNotPresent
+              name: nginx
+              resources:
+                requests:
+                  cpu: "1"
+          restartPolicy: OnFailure
+```
+
+## Task ordering with dependsOn
+
+Use `dependsOn` to sequence task startup. For example, start workers only after the parameter server is running:
+
+```yaml
+tasks:
+  - name: ps
+    replicas: 1
+    template: ...
+  - name: worker
+    replicas: 4
+    dependsOn:
+      name:
+        - ps
+      iteration: all   # wait for ALL listed tasks (or "any")
+    template: ...
+```
+
+## Status fields
+
+The `status` subresource exposes pod counts and the current job phase:
+
+```yaml
+status:
+  state:
+    phase: Running
+  minAvailable: 3
+  running: 6
+  pending: 0
+  succeeded: 0
+  failed: 0
+  retryCount: 0
+```
+
+## Managing jobs
+
+```bash
+# List all Volcano jobs (using short names)
+kubectl get vcjob
+kubectl get vj
+
+# Describe a job
+kubectl describe vcjob my-job
+
+# Delete a job
+kubectl delete vcjob my-job
+```

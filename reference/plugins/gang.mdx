@@ -1,0 +1,159 @@
+---
+title: "Gang Plugin"
+description: Enforce all-or-nothing scheduling for Volcano jobs using the gang plugin.
+keywords: ["gang scheduling", "podgroup", "minAvailable", "all-or-nothing"]
+---
+
+The `gang` plugin implements gang scheduling for Volcano jobs. It ensures that all required pods of a job are schedulable before any are bound to nodes — preventing partial allocations that would hold resources without making progress.
+
+## How gang scheduling works
+
+Gang scheduling treats a job as an atomic unit. A job's `PodGroup` has a `minMember` (exposed in the API as `minAvailable`) field that specifies the minimum number of pods that must be runnable simultaneously. The scheduler will not bind any pod of the job until that threshold can be satisfied.
+
+<Note>
+Without gang scheduling, a job requesting 8 pods might get 5 scheduled and hold their resources indefinitely while waiting for the remaining 3, starving other jobs.
+</Note>
+
+The gang plugin enforces this by registering hooks into the scheduler session:
+
+| Hook | Purpose |
+|------|---------|
+| `JobValidFn` | Rejects a job before scheduling if valid pod count is below `minAvailable` |
+| `JobReadyFn` | Returns `true` only when the job has met all gang constraints |
+| `JobPipelinedFn` | Permits a job to be pipelined (pre-reserved) when pods have been nominated to nodes |
+| `JobOrderFn` | Prioritizes jobs that are already `Ready` over those that are not |
+| `JobStarvingFn` | Marks a job as starving so the preemption action can evict lower-priority pods |
+| `PreemptableFn` / `ReclaimableFn` | Prevents preempting a job below its `minAvailable` threshold |
+
+## Validity checks
+
+When `OnSessionOpen` fires, the gang plugin registers a `JobValidFn` that checks three conditions:
+
+1. **Task-level validity** — each task type has enough valid (non-failed, non-succeeded) pods.
+2. **SubJob validity** — for jobs using partition policies, each sub-group meets its own `minAvailable`.
+3. **Total valid tasks** — the overall count of schedulable pods is at least `minAvailable`.
+
+If any check fails, the job is marked unschedulable and a `PodGroupCondition` of type `PodGroupUnschedulableType` is written with the reason `NotEnoughPods`.
+
+## Preemption and reclaim behavior
+
+The gang plugin's `preemptableFn` is shared by both the preempt and reclaim actions. A pod from a job can only be evicted if doing so still leaves that job with at least `minAvailable` running pods:
+
+```go
+// A pod is a valid victim only if the job retains >= minAvailable tasks afterward.
+if jobOccupiedMap[job.UID] > job.MinAvailable {
+    jobOccupiedMap[job.UID]--
+    victims = append(victims, preemptee)
+}
+```
+
+This prevents cascading failures where evicting one pod causes a running job to drop below its gang threshold.
+
+## Session close reporting
+
+At the end of each scheduling cycle (`OnSessionClose`), the gang plugin:
+
+- Counts tasks that could not be scheduled and emits `metrics.RegisterJobRetries`.
+- Updates the `PodGroupCondition` to `PodGroupScheduled` for jobs that reached `Ready`, or `PodGroupUnschedulableType` for those that did not.
+- Reports aggregate unschedulable job and task counts to Prometheus.
+
+## Enabling the gang plugin
+
+The gang plugin is registered in the scheduler's plugin factory alongside all other built-in plugins. Most default Volcano configurations already include it.
+
+<Steps>
+  <Step title="Open the scheduler ConfigMap">
+    ```bash
+    kubectl edit cm -n volcano-system volcano-scheduler-configmap
+    ```
+  </Step>
+  <Step title="Add the gang plugin to the first tier">
+    Ensure `gang` appears in the first tier alongside `priority` and `conformance`:
+
+    ```yaml
+    kind: ConfigMap
+    apiVersion: v1
+    metadata:
+      name: volcano-scheduler-configmap
+      namespace: volcano-system
+    data:
+      volcano-scheduler.conf: |
+        actions: "enqueue, allocate, backfill, preempt"
+        tiers:
+        - plugins:
+          - name: priority
+          - name: gang
+          - name: conformance
+        - plugins:
+          - name: drf
+          - name: predicates
+          - name: proportion
+          - name: nodeorder
+          - name: binpack
+    ```
+  </Step>
+</Steps>
+
+### Disabling preemptable behavior
+
+If you do not want gang-scheduled jobs to be preempted, set `enablePreemptable: false`:
+
+```yaml
+- name: gang
+  enablePreemptable: false
+```
+
+## Effect on job lifecycle
+
+<CardGroup cols={2}>
+  <Card title="Job pending" icon="clock">
+    The job stays in `Pending` until `minAvailable` pods can all be placed simultaneously. Individual pods are not bound before the threshold is met.
+  </Card>
+  <Card title="Job pipelined" icon="arrow-right">
+    When nodes are nominated but not yet bound, the job enters `Pipelined` state. The gang plugin allows this as a stepping stone to `Running`.
+  </Card>
+  <Card title="Job ready" icon="circle-check">
+    Once `minAvailable` pods are running (or in allocated state), the job is marked `Ready` and remaining pods can be scheduled freely.
+  </Card>
+  <Card title="Job starving" icon="triangle-exclamation">
+    If a ready job cannot place its remaining pods, it is flagged as starving. The preempt action uses this signal to evict lower-priority workloads.
+  </Card>
+</CardGroup>
+
+## Deadlock prevention
+
+A deadlock occurs when multiple jobs each hold some resources and none can proceed because all are waiting for the remaining resources held by others. Volcano avoids this through the `IsStarving()` check combined with the preempt action:
+
+1. The gang plugin marks any job that cannot reach `minAvailable` as starving.
+2. The preempt action identifies starving jobs and evicts tasks from lower-priority jobs — but only if those jobs will still retain their own `minAvailable` after eviction (enforced by `preemptableFn`).
+3. Resources freed by eviction allow the starving job to proceed.
+
+<Warning>
+Deadlocks can still occur if all jobs have equal priority and none can be preempted. Assign distinct priorities to jobs with large resource demands to avoid this scenario.
+</Warning>
+
+## Example: VCJob with minAvailable
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: training-job
+spec:
+  minAvailable: 4
+  schedulerName: volcano
+  tasks:
+    - name: worker
+      replicas: 8
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: my-training-image:latest
+              resources:
+                requests:
+                  cpu: "2"
+                  memory: "4Gi"
+```
+
+In this example the job requires at least 4 of its 8 worker pods to be schedulable before any are bound. If the cluster only has capacity for 3 pods, all 8 remain pending.

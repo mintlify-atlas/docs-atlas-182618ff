@@ -1,0 +1,206 @@
+---
+title: "Running Ray Jobs"
+description: Submit Ray clusters and jobs on Kubernetes using Volcano scheduling.
+keywords: ["ray", "kuberay", "volcano", "kubernetes", "distributed computing", "ray cluster", "gang scheduling"]
+---
+
+Volcano supports Ray workloads through its native `ray` plugin or by integrating with [KubeRay](https://github.com/ray-project/kuberay). Both approaches use Volcano's gang scheduling to ensure the Ray head node and all workers start together.
+
+## How the ray plugin works
+
+When you declare `ray` in the `plugins` field of a Volcano Job, the plugin:
+
+- Configures the `ray start` commands for the head and worker containers automatically — you do not need to specify them manually
+- Opens three ports on the head node: GCS (`6379`), Ray Dashboard (`8265`), and client server (`10001`)
+- Creates a Kubernetes service mapped to the head node ports for external access to the dashboard and job submission API
+
+The `svc` plugin is required alongside `ray` to create the headless service used for peer discovery.
+
+## Plugin parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `--head` | string | `head` | Name of the head task |
+| `--worker` | string | `worker` | Name of the worker task |
+| `--headContainer` | string | `head` | Name of the main container in the head task |
+| `--workerContainer` | string | `worker` | Name of the main container in the worker task |
+| `--port` | string | `6379` | GCS port (Ray's internal cluster communication) |
+| `--dashboardPort` | string | `8265` | Ray Dashboard port |
+| `--clientServerPort` | string | `10001` | Ray client server port |
+
+## Job structure
+
+A Ray Volcano Job has two task types:
+
+| Task | Replicas | Role |
+|------|----------|------|
+| `head` | 1 | Runs the GCS server, scheduler, and dashboard |
+| `worker` | N | Runs Ray worker processes |
+
+Set `minAvailable` to `1 + N` (head + all workers) to enable gang scheduling for the full cluster.
+
+## Example
+
+The following job creates a Ray cluster with one head node and two workers.
+
+```yaml
+apiVersion: batch.volcano.sh/v1alpha1
+kind: Job
+metadata:
+  name: ray-cluster-job
+spec:
+  minAvailable: 3
+  schedulerName: volcano
+  plugins:
+    ray: []
+    svc: []
+  policies:
+    - event: PodEvicted
+      action: RestartJob
+  queue: default
+  tasks:
+    - replicas: 1
+      name: head
+      template:
+        spec:
+          containers:
+            - name: head
+              image: rayproject/ray:latest-py311-cpu
+              resources: {}
+          restartPolicy: OnFailure
+    - replicas: 2
+      name: worker
+      template:
+        spec:
+          containers:
+            - name: worker
+              image: rayproject/ray:latest-py311-cpu
+              resources: {}
+          restartPolicy: OnFailure
+```
+
+<Note>
+The `ray` plugin injects `ray start --head` and `ray start --address` commands automatically. You do not need to specify the startup command in the container spec when using this plugin.
+</Note>
+
+After applying the manifest, three pods are created:
+
+```bash
+kubectl get pod
+```
+
+```text
+NAME                       READY   STATUS    RESTARTS   AGE
+ray-cluster-job-head-0     1/1     Running   0          106s
+ray-cluster-job-worker-0   1/1     Running   0          106s
+ray-cluster-job-worker-1   1/1     Running   0          106s
+```
+
+The `svc` plugin also creates a service for the head node:
+
+```bash
+kubectl get service
+```
+
+```text
+NAME                       TYPE        CLUSTER-IP     EXTERNAL-IP   PORT(S)                       AGE
+ray-cluster-job            ClusterIP   None           <none>        <none>                        3s
+ray-cluster-job-head-svc   ClusterIP   10.96.184.65   <none>        6379/TCP,8265/TCP,10001/TCP   3s
+```
+
+## Accessing the Ray Dashboard and submitting jobs
+
+Use `kubectl port-forward` to access the Ray Dashboard:
+
+```bash
+kubectl port-forward service/ray-cluster-job-head-svc 8265:8265 &
+```
+
+Then submit a job via the Ray CLI:
+
+```bash
+ray job submit --address http://localhost:8265 -- \
+  python -c "import ray; ray.init(); print(ray.cluster_resources())"
+```
+
+## Using with KubeRay
+
+[KubeRay](https://github.com/ray-project/kuberay) manages Ray clusters as Kubernetes CRDs (`RayCluster`, `RayJob`, `RayService`). To use Volcano for scheduling with KubeRay, set `schedulerName: volcano` in each pod template and create a matching PodGroup.
+
+```yaml
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: raycluster-volcano
+spec:
+  headGroupSpec:
+    template:
+      spec:
+        schedulerName: volcano
+        containers:
+          - name: ray-head
+            image: rayproject/ray:2.9.0
+            resources:
+              limits:
+                cpu: "1"
+                memory: "2Gi"
+  workerGroupSpecs:
+    - replicas: 2
+      groupName: small-group
+      template:
+        spec:
+          schedulerName: volcano
+          containers:
+            - name: ray-worker
+              image: rayproject/ray:2.9.0
+              resources:
+                limits:
+                  cpu: "1"
+                  memory: "2Gi"
+```
+
+<Tip>
+When using KubeRay with Volcano, create a PodGroup with `minMember` set to `1 + <worker replicas>` in the same namespace before or alongside the RayCluster. This enables Volcano's gang scheduling for the full cluster.
+</Tip>
+
+## GPU scheduling with Ray
+
+To request GPUs, add resource limits to your container specs. Volcano will gang-schedule the entire Ray cluster atomically, ensuring GPU-requesting pods are only placed when all resources are available:
+
+```yaml
+containers:
+  - name: ray-worker
+    image: rayproject/ray:latest-gpu
+    resources:
+      limits:
+        nvidia.com/gpu: "1"
+        cpu: "4"
+        memory: "16Gi"
+      requests:
+        nvidia.com/gpu: "1"
+        cpu: "4"
+        memory: "16Gi"
+```
+
+<Warning>
+Ray requires the head and worker nodes to be able to communicate on the GCS port (default `6379`). Ensure your cluster's network policy allows traffic on this port between pods in the job.
+</Warning>
+
+## Checking job status
+
+```bash
+# List Volcano jobs
+kubectl get vcjob
+
+# Describe a Ray cluster job
+kubectl describe vcjob ray-cluster-job
+
+# Check head node logs
+kubectl logs ray-cluster-job-head-0
+
+# Check a worker node's logs
+kubectl logs ray-cluster-job-worker-0
+
+# Check the Ray Dashboard service
+kubectl get service ray-cluster-job-head-svc
+```

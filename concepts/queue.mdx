@@ -1,0 +1,226 @@
+---
+title: "Queue"
+description: "The scheduling.volcano.sh/v1beta1 Queue resource — weight, capability, guarantee, and state management."
+keywords: ["volcano", "queue", "resource sharing", "weight", "capacity", "multi-tenancy"]
+---
+
+A Queue is a cluster-scoped resource (`scheduling.volcano.sh/v1beta1`) that acts as a container for jobs sharing cluster resources. The Volcano scheduler allocates resources to queues according to their configured weights and capacities, then schedules jobs within each queue according to job priority and order.
+
+Queues are the foundation of Volcano's multi-tenancy model: each user or team is assigned one or more queues, and resource limits are enforced at the queue level.
+
+**Short names:** `q`, `queue-v1beta1`
+
+<Note>
+Queues are cluster-scoped (not namespaced). Jobs from any namespace can belong to the same queue, allowing cross-namespace resource sharing.
+</Note>
+
+## Spec fields
+
+<ParamField body="weight" type="integer" default="1">
+  The relative weight of this queue when dividing cluster resources with the `proportion` plugin. A queue's deserved share is `(weight / total-weight) * total-resources`.
+
+  For example, if queue A has `weight: 1` and queue B has `weight: 2`, queue A receives ~33% of cluster resources and queue B receives ~67%.
+
+  Valid range: 1–65535.
+</ParamField>
+
+<ParamField body="capability" type="ResourceList">
+  A hard cap on the maximum resources this queue can use at any time, regardless of weight or cluster availability. Pods in this queue will not be scheduled if doing so would exceed `capability`.
+
+  ```yaml
+  capability:
+    cpu: "40"
+    memory: 80Gi
+  ```
+</ParamField>
+
+<ParamField body="guarantee" type="Guarantee">
+  The minimum resources reserved for this queue, used by the `capacity` plugin. Even when the cluster is fully utilized by other queues, this queue is guaranteed at least these resources.
+
+  ```yaml
+  guarantee:
+    resource:
+      cpu: "10"
+      memory: 20Gi
+  ```
+</ParamField>
+
+<ParamField body="deserved" type="ResourceList">
+  The amount of resources configured by the user for this queue. Resources beyond `deserved` can be shared with other queues and reclaimed back when needed.
+</ParamField>
+
+<ParamField body="reclaimable" type="boolean" default="true">
+  Whether idle resources in this queue can be temporarily used by other queues and reclaimed when needed. Set to `false` to prevent other queues from borrowing this queue's idle resources.
+</ParamField>
+
+<ParamField body="priority" type="integer" default="0">
+  The priority of this queue. Higher values are scheduled first and reclaimed last.
+</ParamField>
+
+<ParamField body="parent" type="string">
+  The name of a parent queue. Used with the `capacity` plugin to build a hierarchical queue tree. Child queues share resources within their parent's allocation.
+</ParamField>
+
+<ParamField body="dequeueStrategy" type="string" default="traverse">
+  Controls how jobs are dequeued from this queue:
+  - `traverse` (default): if the head-of-queue job cannot be scheduled, skip it and try the next job.
+  - `fifo`: strict FIFO; if the head-of-queue job cannot be scheduled, no further jobs from this queue are attempted.
+</ParamField>
+
+<ParamField body="affinity" type="Affinity">
+  Node group affinity and anti-affinity rules for pods in this queue. Constrains which node groups are eligible.
+</ParamField>
+
+## Queue states
+
+| State | Default | Accepts new jobs | Can be deleted | Can be scheduled |
+|-------|:-------:|:----------------:|:--------------:|:----------------:|
+| `Open` | Yes | Yes | No | Yes |
+| `Closing` | No | No | No | Yes |
+| `Closed` | No | No | Yes | Yes |
+| `Unknown` | No | — | — | — |
+
+**State transitions:**
+
+<Steps>
+  <Step title="Open">
+    The queue accepts new job submissions. All scheduling proceeds normally. This is the default state when a queue is created.
+  </Step>
+  <Step title="Closing">
+    A transient state entered automatically when a user requests `Closed` but the queue still has running or pending jobs. New submissions are rejected. Existing jobs continue to run and be scheduled. The queue moves to `Closed` once all jobs exit.
+  </Step>
+  <Step title="Closed">
+    No new jobs can be submitted. The queue can now be deleted. Existing jobs that were already running may still be scheduled. Only the `default` queue cannot be deleted.
+  </Step>
+</Steps>
+
+<Warning>
+The `default` queue cannot be deleted. Jobs that do not specify a queue are automatically placed in the `default` queue.
+</Warning>
+
+## How weights map to resource shares
+
+The `proportion` plugin divides cluster resources proportionally based on queue weights. Given a cluster with 100 CPU cores:
+
+| Queue | Weight | Deserved share |
+|-------|--------|---------------|
+| `team-a` | 1 | ~33 cores |
+| `team-b` | 2 | ~67 cores |
+
+If `team-a` has idle resources, those cores can be used by `team-b` (if `reclaimable: true`). When `team-a` needs its resources back, the `reclaim` scheduler action evicts tasks from `team-b` to return them.
+
+## Hierarchical queues
+
+With the `capacity` plugin, queues can be organized in a parent/child hierarchy. A parent queue defines the total allocation, and child queues share within it:
+
+```yaml
+# Parent queue
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: engineering
+spec:
+  deserved:
+    cpu: "80"
+    memory: 160Gi
+---
+# Child queues
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: ml-team
+spec:
+  parent: engineering
+  deserved:
+    cpu: "50"
+    memory: 100Gi
+---
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: data-team
+spec:
+  parent: engineering
+  deserved:
+    cpu: "30"
+    memory: 60Gi
+```
+
+## Complete example
+
+```yaml
+apiVersion: scheduling.volcano.sh/v1beta1
+kind: Queue
+metadata:
+  name: ml-training
+spec:
+  weight: 2
+  capability:
+    cpu: "100"
+    memory: 200Gi
+  guarantee:
+    resource:
+      cpu: "20"
+      memory: 40Gi
+  reclaimable: true
+  priority: 10
+  dequeueStrategy: traverse
+```
+
+## Managing queues
+
+<Tabs>
+  <Tab title="kubectl">
+    ```bash
+    # List all queues
+    kubectl get queues
+
+    # Describe a queue
+    kubectl describe queue ml-training
+
+    # Check queue status (running/pending/inqueue job counts)
+    kubectl get queue ml-training -o yaml
+    ```
+  </Tab>
+  <Tab title="vcctl">
+    ```bash
+    # Create a queue with weight
+    vcctl queue create --name myqueue --weight 10
+
+    # Get a specific queue
+    vcctl queue get --name myqueue
+
+    # List all queues
+    vcctl queue list
+
+    # Open a closed queue
+    vcctl queue operate --name myqueue --action open
+
+    # Close a queue (graceful drain)
+    vcctl queue operate --name myqueue --action close
+
+    # Update a queue's weight
+    vcctl queue operate --name myqueue --action update --weight 5
+
+    # Delete a queue
+    vcctl queue delete --name myqueue
+    ```
+  </Tab>
+</Tabs>
+
+## Queue status
+
+The `status` subresource reports the number of PodGroups in each phase within the queue:
+
+```yaml
+status:
+  state: Open
+  pending: 2
+  inqueue: 1
+  running: 5
+  completed: 12
+  unknown: 0
+  allocated:
+    cpu: "30"
+    memory: 60Gi
+```

@@ -1,97 +1,88 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Volcano — Cloud Native Batch Scheduling"
+description: "A Kubernetes-native batch system for AI/ML, HPC, and Big Data workloads. Gang scheduling, fair-share queues, and deep framework integrations — all in one CNCF project."
 ---
 
-## Setting up
+Volcano is a Cloud Native batch scheduling system that extends Kubernetes with powerful capabilities for running distributed AI/ML training, HPC simulations, genomics pipelines, and Big Data analytics. As a CNCF incubating project, Volcano is trusted by organizations worldwide to run production-scale workloads.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Install Volcano and run your first batch job in minutes
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    Understand the scheduler, controllers, and webhook components
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Core Concepts" icon="book" href="/concepts/job">
+    Learn about Jobs, Queues, PodGroups, and scheduling actions
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Workload Guides" icon="layer-group" href="/workloads/pytorch">
+    Integrate with PyTorch, TensorFlow, Spark, MPI, and Ray
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Volcano?
 
-Everything you need to create world-class documentation.
+Volcano fills critical gaps in standard Kubernetes scheduling for batch and elastic workloads:
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Gang scheduling" icon="users">
+    All-or-nothing scheduling ensures distributed jobs get all required pods simultaneously, preventing resource deadlocks
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Fair-share queuing" icon="scale-balanced">
+    Hierarchical queues with DRF and capacity plugins allocate cluster resources fairly across teams and projects
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Preemption and reclaim" icon="arrow-right-arrow-left">
+    Priority-driven preemption reclaims idle resources from low-priority jobs without disrupting critical workloads
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="Framework integrations" icon="plug">
+    Native plugins for PyTorch, TensorFlow, MPI, Spark, Ray, PaddlePaddle, and more
   </Card>
-</Columns>
+  <Card title="Topology-aware scheduling" icon="network-wired">
+    NUMA-aware and network topology-aware placement minimizes communication overhead for HPC and LLM training
+  </Card>
+  <Card title="JobFlow orchestration" icon="diagram-project">
+    DAG-based workflow engine chains Volcano jobs into multi-stage pipelines with dependency management
+  </Card>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install Volcano on your cluster">
+    Deploy Volcano using Helm or a single kubectl apply. Requires Kubernetes 1.24+.
+
+    ```bash
+    helm repo add volcano-sh https://volcano-sh.github.io/helm-charts
+    helm install volcano volcano-sh/volcano -n volcano-system --create-namespace
+    ```
+  </Step>
+  <Step title="Create your first queue">
+    Queues control resource allocation across teams. Create one to get started.
+
+    ```yaml
+    apiVersion: scheduling.volcano.sh/v1beta1
+    kind: Queue
+    metadata:
+      name: my-team
+    spec:
+      weight: 1
+      reclaimable: true
+    ```
+  </Step>
+  <Step title="Submit a batch job">
+    Define a Volcano Job with tasks and submit it to your queue.
+
+    ```bash
+    kubectl apply -f my-job.yaml
+    vjobs
+    ```
+  </Step>
+</Steps>
+
+## Kubernetes compatibility
+
+Volcano supports Kubernetes 1.24 through 1.35. See the [quickstart](/quickstart) for the full compatibility matrix.
+
+## CNCF project
+
+Volcano is an incubating project of the Cloud Native Computing Foundation. It is free to use under the Apache-2.0 license.
